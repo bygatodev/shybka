@@ -14,7 +14,7 @@ Unicode true
 !ifndef CAD
   !define CAD "..\target\dist\shybka_cad.dll"
 !endif
-!define VER "0.8.1"
+!define VER "0.9.0"
 !define THUMB "ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}"
 !define PROG "Shybka.Model"
 !define CLS "Software\Classes"

@@ -4,7 +4,7 @@ exclude = ["vendor/eframe", "crates/setup"]
 
 [package]
 name = "shybka"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Швидкий переглядач 3D-моделей"
 authors = ["gato"]

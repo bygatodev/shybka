@@ -68,6 +68,11 @@ pub(crate) fn weld(p: &Part) -> (Vec<[f32; 3]>, Vec<u32>) {
 }
 
 pub fn analyze(p: &Part) -> Analysis {
+    // Розфарбоване тіло малюється як є, а рахується за початковою сіткою.
+    if let Some(b) = &p.base { return measure(b, false); }
+    measure(p, p.vcol.is_empty() && p.tex.is_none())
+}
+fn measure(p: &Part, welded_ok: bool) -> Analysis {
     let origin = p.pos.first().map_or(Vec3::ZERO, |v| Vec3::from(*v)).as_dvec3();
     let (area, volume) = (0..p.tris()).into_par_iter().with_min_len(16384).map(|t| {
         let [a, b, c] = p.tri(t).map(|v| v.as_dvec3() - origin);
@@ -132,7 +137,6 @@ pub fn analyze(p: &Part) -> Analysis {
         }
         for (l, o) in jobs.into_par_iter().map(|(a, b, e, base)| scan(a, b, e, base)).collect::<Vec<_>>() { lines.extend(l); stats.open_edges += o; }
     }
-    let welded_ok = p.vcol.is_empty() && p.tex.is_none();
     let (mut lod, mut chunks) = ([vec![], vec![]], vec![]);
     if welded_ok && tris >= HEAVY {
         (idx, chunks) = chunk(&pos, &idx);

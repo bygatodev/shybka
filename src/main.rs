@@ -409,7 +409,7 @@ impl App {
                     match res {
                         Ok((parts, skipped)) => {
                             self.error = None;
-                            let mut items: Vec<Item> = parts.into_iter().map(|p| Item { visible: !p.hidden, bounds: mesh::bounds(&p), tris: p.tris(), part: p, stats: None, edges: true }).collect();
+                            let mut items: Vec<Item> = parts.into_iter().map(|p| Item { visible: !p.hidden, bounds: mesh::bounds(&p), tris: p.solid().tris(), part: p, stats: None, edges: true }).collect();
                             if items.iter().all(|i| !i.visible) { items.iter_mut().for_each(|i| i.visible = true); }
                             if let Some(k) = keep.as_ref().filter(|k| k.visible.len() == items.len()) { for (i, v) in items.iter_mut().zip(&k.visible) { i.visible = *v; } }
                             if let Some(k) = &keep { self.y_up = k.y_up; }
@@ -493,7 +493,7 @@ impl App {
         let cut = self.cut();
         let keep = |p: Vec3| cut.is_none_or(|c| m.transform_point3(p).dot(c.truncate()) <= c.w);
         let (i, (k, t)) = d.items.iter().enumerate().filter(|i| i.1.visible)
-            .filter_map(|(n, i)| mesh::pick(&i.part, lo, ld, keep).map(|h| (n, h))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+            .filter_map(|(n, i)| mesh::pick(i.part.solid(), lo, ld, keep).map(|h| (n, h))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
         Some((i, t, o + dir * k))
     }
     fn clear_marks(&mut self) { self.hover = None; self.sel.clear(); self.remark(); }
@@ -507,7 +507,7 @@ impl App {
         let Some(topo) = self.topo.get(&i).cloned() else {
             if self.topo_asked.insert(i) {
                 let (tx, part, gen) = (self.tx.clone(), self.doc.as_ref()?.items[i].part.clone(), GEN.load(Ordering::SeqCst));
-                std::thread::spawn(move || post(&tx, Msg::Topo { gen, i, topo: Arc::new(mesh::background(|| Topo::new(&part))) }));
+                std::thread::spawn(move || post(&tx, Msg::Topo { gen, i, topo: Arc::new(mesh::background(|| Topo::new(part.solid()))) }));
             }
             return None;
         };

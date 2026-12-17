@@ -50,18 +50,52 @@ pub fn others() -> usize { std::env::var_os("SHYBKA_OTHERS").and_then(|f| std::f
 pub fn gpus() -> (String, String) {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::*;
-    let find = || -> windows::core::Result<(String, String)> { unsafe {
+    let name = |d: &DXGI_ADAPTER_DESC1| { let n = d.Description.iter().position(|c| *c == 0).unwrap_or(d.Description.len()); String::from_utf16_lossy(&d.Description[..n]).trim().to_string() };
+    let find = || -> windows::core::Result<(String, String, Vec<(String, u64)>)> { unsafe {
         let f: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let f: IDXGIFactory6 = f.cast()?;
-        let get = |p| -> windows::core::Result<(String, (u32, i32))> {
-            let d = f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, p)?.GetDesc1()?;
-            let n = d.Description.iter().position(|c| *c == 0).unwrap_or(d.Description.len());
-            Ok((String::from_utf16_lossy(&d.Description[..n]), (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart)))
-        };
-        let (low, high) = (get(DXGI_GPU_PREFERENCE_MINIMUM_POWER)?, get(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?);
-        Ok((low.0, if low.1 == high.1 { String::new() } else { high.0 }))
+        let mut all = vec![];
+        for i in 0..32 {
+            let Ok(d) = f.EnumAdapters1(i).and_then(|a| a.GetDesc1()) else { break };
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 { all.push((name(&d), d.DedicatedVideoMemory as u64)); }
+        }
+        let get = |p| f.cast::<IDXGIFactory6>().and_then(|f| f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, p)).and_then(|a| a.GetDesc1()).map(|d| name(&d)).unwrap_or_default();
+        Ok((get(DXGI_GPU_PREFERENCE_MINIMUM_POWER), get(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE), all))
     } };
-    find().unwrap_or_default()
+    let (low, high, all) = find().unwrap_or_default();
+    pair(&low, &high, &all, &display_names())
+}
+/// Усі відеоадаптери, які знає Windows, навіть без монітора.
+#[cfg(windows)]
+fn display_names() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    let mut out: Vec<String> = vec![];
+    for i in 0..64 {
+        // SAFETY: звичайна структура для відповіді, розмір указано.
+        let mut d: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        d.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d, 0) } == 0 { break; }
+        let n = d.DeviceString.iter().position(|c| *c == 0).unwrap_or(d.DeviceString.len());
+        out.push(String::from_utf16_lossy(&d.DeviceString[..n]).trim().to_string());
+    }
+    out
+}
+/// Драйвер ноутбука інколи підставляє потужну карту на обидва запити. Тоді другу шукаємо в загальних списках:
+/// `all` - назви з обсягом власної пам'яті, `shown` - адаптери Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pair(low: &str, high: &str, all: &[(String, u64)], shown: &[String]) -> (String, String) {
+    if !low.is_empty() && !high.is_empty() && low != high { return (low.into(), high.into()); }
+    let real = |n: &str| { let l = n.to_lowercase(); ["nvidia", "geforce", "amd", "radeon", "intel", "qualcomm", "adreno"].iter().any(|k| l.contains(k)) };
+    let mut v: Vec<(&str, u64)> = vec![];
+    for (n, m) in all.iter().map(|a| (a.0.as_str(), a.1)).chain(shown.iter().map(|n| (n.as_str(), 0))) {
+        if real(n) && !v.iter().any(|x| x.0 == n) { v.push((n, m)); }
+    }
+    // Вбудована має найменше власної пам'яті; карта, якої немає в DXGI, прихована саме як слабша.
+    v.sort_by_key(|x| (x.1, x.0.to_lowercase().contains("nvidia")));
+    match &v[..] {
+        [] => (if low.is_empty() { high } else { low }.into(), String::new()),
+        [one] => (one.0.into(), String::new()),
+        [a, .., b] => (a.0.into(), b.0.into()),
+    }
 }
 #[cfg(not(windows))]
 pub fn gpus() -> (String, String) {
@@ -106,6 +140,18 @@ pub fn repaired() -> bool { false }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_cards_are_found() {
+        let (i, n) = ("Intel(R) UHD Graphics", "NVIDIA GeForce RTX 5060 Laptop GPU");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let both = (i.to_string(), n.to_string());
+        assert_eq!(super::pair(i, n, &[], &[]), both);
+        // Драйвер відповів однією картою, але інша є в одному зі списків.
+        assert_eq!(super::pair(n, n, &[(n.into(), 8 << 30), (i.into(), 128 << 20)], &[]), both);
+        assert_eq!(super::pair(n, n, &[(n.into(), 8 << 30)], &s(&[n, n, i, i, "Parsec Virtual Display Adapter"])), both);
+        assert_eq!(super::pair("", "", &[], &s(&[n, i])), both);
+        assert_eq!(super::pair(n, n, &[(n.into(), 8 << 30)], &s(&[n, n])), (n.to_string(), String::new()));
+    }
     #[test]
     fn gpu_setting_keeps_neighbours() {
         assert_eq!(super::gpu_text("", 2), "GpuPreference=2;");

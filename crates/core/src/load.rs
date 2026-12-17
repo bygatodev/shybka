@@ -33,6 +33,8 @@ pub struct Part {
     /// Координати текстури для кожної вершини (початок - лівий верхній кут) або порожньо.
     pub uv: Vec<[f32; 2]>,
     pub tex: Option<Arc<Texture>>,
+    /// Сітка до розфарбування: фарба ділить трикутники, а розміри, ребра й лінійка рахуються за цією.
+    pub base: Option<Arc<Part>>,
 }
 /// Розпакована картинка, RGBA.
 pub struct Texture { pub w: u32, pub h: u32, pub px: Vec<u8> }
@@ -56,6 +58,8 @@ impl Texture {
 }
 
 impl Part {
+    /// Початкова форма тіла, без поділу фарбою.
+    pub fn solid(&self) -> &Part { self.base.as_deref().unwrap_or(self) }
     pub fn tris(&self) -> usize {
         if self.idx.is_empty() { self.pos.len() / 3 } else { self.idx.len() / 3 }
     }
@@ -660,7 +664,7 @@ fn unit(u: Option<&[u8]>) -> f32 {
 
 struct Use { path: String, id: u32, m: Affine3A }
 #[derive(Default)]
-struct Obj { name: String, other: bool, pos: Vec<[f32; 3]>, idx: Vec<u32>, col: Vec<[u8; 3]>, color: Option<[u8; 3]>, uses: Vec<Use> }
+struct Obj { name: String, other: bool, pos: Vec<[f32; 3]>, idx: Vec<u32>, col: Vec<[u8; 3]>, color: Option<[u8; 3]>, uses: Vec<Use>, paint: Vec<(u32, Box<[u8]>)> }
 #[derive(Default)]
 struct ModelXml { objs: HashMap<u32, Obj>, items: Vec<Use>, scale: f32 }
 
@@ -698,8 +702,8 @@ fn model_xml(b: &[u8], me: &str) -> ModelXml {
                 o.pos = join(parts);
             }
             b"triangles" if !t.close && !t.empty => {
-                let parts: Vec<(Vec<u32>, Vec<[u8; 3]>, bool)> = split(it.inner(b"triangles"), b'<').into_par_iter().map(|b| {
-                    let (mut idx, mut col, mut any) = (vec![], vec![], false);
+                let mut parts: Vec<(Vec<u32>, Vec<[u8; 3]>, bool, Vec<(u32, Box<[u8]>)>)> = split(it.inner(b"triangles"), b'<').into_par_iter().map(|b| {
+                    let (mut idx, mut col, mut any, mut paint) = (vec![], vec![], false, vec![]);
                     for t in tags(b).filter(|t| t.name == b"triangle" && !t.close) {
                         let mut v = [u32::MAX; 3];
                         let (mut p, mut p1) = (pid, None);
@@ -707,7 +711,9 @@ fn model_xml(b: &[u8], me: &str) -> ModelXml {
                             let n = int(x).and_then(|n| u32::try_from(n).ok());
                             match k {
                                 b"v1" => v[0] = n.unwrap_or(u32::MAX), b"v2" => v[1] = n.unwrap_or(u32::MAX), b"v3" => v[2] = n.unwrap_or(u32::MAX),
-                                b"pid" => p = n, b"p1" => p1 = n, _ => {}
+                                b"pid" => p = n, b"p1" => p1 = n,
+                                b"paint_color" | b"mmu_segmentation" if !x.is_empty() => paint.push((idx.len() as u32 / 3, x.into())),
+                                _ => {}
                             }
                         }
                         idx.extend(v);
@@ -717,12 +723,17 @@ fn model_xml(b: &[u8], me: &str) -> ModelXml {
                             col.push(c);
                         } else if any { col.push(o.color.unwrap_or(DEFAULT_COLOR)); }
                     }
-                    (idx, col, any)
+                    (idx, col, any, paint)
                 }).collect();
                 any_tri_col = parts.iter().any(|p| p.2);
                 if any_tri_col { for p in &parts {
                     if p.2 { o.col.extend(&p.1) } else { o.col.resize(o.col.len() + p.0.len() / 3, o.color.unwrap_or(DEFAULT_COLOR)) }
                 } }
+                let mut from = 0;
+                for p in &mut parts {
+                    o.paint.extend(p.3.drain(..).map(|(t, s)| (t + from, s)));
+                    from += p.0.len() as u32 / 3;
+                }
                 o.idx = join(parts.into_iter().map(|p| p.0).collect());
             }
             b"model" if !t.close => out.scale = unit(t.get("unit")),
@@ -756,7 +767,40 @@ fn model_xml(b: &[u8], me: &str) -> ModelXml {
 
 /// Назви, кольори філаментів і службові тіла з проєктів Bambu Studio / OrcaSlicer.
 #[derive(Default)]
-struct Slicer { name: HashMap<u32, String>, color: HashMap<u32, [u8; 3]>, part_name: HashMap<(u32, u32), String>, part_color: HashMap<(u32, u32), [u8; 3]>, helper: HashMap<(u32, u32), bool> }
+struct Slicer { name: HashMap<u32, String>, color: HashMap<u32, [u8; 3]>, part_name: HashMap<(u32, u32), String>, part_color: HashMap<(u32, u32), [u8; 3]>, helper: HashMap<(u32, u32), bool>,
+    /// Кольори філаментів по порядку; у PrusaSlicer ще й філамент об'єкта та його частин (перший і останній трикутник).
+    fil: Vec<[u8; 3]>, extruder: HashMap<u32, u32>, ranges: HashMap<u32, Vec<(u32, u32, u32)>> }
+impl Slicer {
+    fn filament(&self, n: u32) -> [u8; 3] {
+        let i = n.max(1) as usize - 1;
+        self.fil.get(i).copied().unwrap_or(crate::paint::SPARE[i % crate::paint::SPARE.len()])
+    }
+    /// Проєкт PrusaSlicer: кольори в текстовому файлі, частини об'єкта - відрізки спільного списку трикутників.
+    fn prusa(&mut self, settings: &[u8], project: &[u8]) {
+        let list = |key: &[u8]| -> Vec<Option<[u8; 3]>> {
+            lines(project).find_map(|l| l.trim_ascii().strip_prefix(b"; ")?.strip_prefix(key)?.strip_prefix(b" = ")).map_or(vec![], |v| v.split(|c| *c == b';').map(|c| hex(c.trim_ascii())).collect())
+        };
+        let (own, fil) = (list(b"extruder_colour"), list(b"filament_colour"));
+        self.fil = (0..own.len().max(fil.len())).map_while(|i| own.get(i).copied().flatten().or(fil.get(i).copied().flatten())).collect();
+        let mut ob = 0;
+        for t in tags(settings).filter(|t| !t.close) {
+            match t.name {
+                b"object" => ob = t.id("id").unwrap_or(0),
+                b"volume" => if let (Some(a), Some(b)) = (t.id("firstid"), t.id("lastid")) { self.ranges.entry(ob).or_default().push((a, b, 0)); }
+                b"metadata" if t.get("key") == Some(b"extruder") => {
+                    let n = t.id("value").unwrap_or(0);
+                    match t.get("type") {
+                        Some(b"object") => { self.extruder.insert(ob, n); }
+                        Some(b"volume") => if let Some(r) = self.ranges.get_mut(&ob).and_then(|r| r.last_mut()) { r.2 = n; }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in self.ranges.values_mut() { r.sort_unstable(); }
+    }
+}
 fn slicer(settings: &[u8], project: &[u8]) -> Slicer {
     let mut s = Slicer::default();
     let mut fil: Vec<[u8; 3]> = vec![];
@@ -789,6 +833,7 @@ fn slicer(settings: &[u8], project: &[u8]) -> Slicer {
             _ => {}
         }
     }
+    s.fil = fil;
     s
 }
 
@@ -808,7 +853,10 @@ fn threemf(b: &[u8]) -> Res<Vec<Part>> {
     }).map(|p| p.trim_start_matches('/').to_string()).unwrap_or_else(|| "3D/3dmodel.model".into());
     let files: Vec<(String, Vec<u8>)> = names.iter().map(|n| n.trim_start_matches('/').to_string())
         .filter(|n| n.to_lowercase().ends_with(".model")).filter_map(|n| { let d = get(&n)?; Some((n, d)) }).collect();
-    let sl = slicer(&get("Metadata/model_settings.config").unwrap_or_default(), &get("Metadata/project_settings.config").unwrap_or_default());
+    let mut sl = slicer(&get("Metadata/model_settings.config").unwrap_or_default(), &get("Metadata/project_settings.config").unwrap_or_default());
+    if sl.fil.is_empty() {
+        if let Some(p) = get("Metadata/Slic3r_PE.config") { sl.prusa(&get("Metadata/Slic3r_PE_model.config").unwrap_or_default(), &p); }
+    }
     let models: HashMap<String, ModelXml> = files.par_iter().map(|(n, d)| (n.to_lowercase(), model_xml(d, n))).collect();
     let main = models.get(&root.to_lowercase()).ok_or("У 3MF немає моделі")?;
 
@@ -832,7 +880,20 @@ fn threemf(b: &[u8]) -> Res<Vec<Part>> {
             if *total > MAX_TRIS { return err("Модель надто велика"); }
             let pos = o.pos.par_iter().map(|p| m.transform_point3((*p).into()).to_array()).collect();
             let mut p = Part { name: cx.name.clone(), color: cx.color, hidden: cx.hidden, pos, idx: o.idx.clone(), ..Default::default() };
-            if !o.col.is_empty() { p = colorize(p, o.col.clone()); }
+            // PrusaSlicer: філамент частини, а якщо не вказано - об'єкта.
+            let ranges = sl.ranges.get(&u.id).map_or(&[][..], |r| r);
+            let own = sl.extruder.get(&u.id).copied().unwrap_or(0);
+            let part = |t: usize| {
+                let r = ranges.get(ranges.partition_point(|r| r.0 as usize <= t).wrapping_sub(1)).filter(|r| t <= r.1 as usize);
+                sl.filament(r.map(|r| r.2).filter(|n| *n > 0).unwrap_or(own))
+            };
+            if !o.paint.is_empty() {
+                let plain = cx.color.unwrap_or_else(|| sl.filament(1));
+                p.color = p.color.or(Some(plain));
+                p = crate::paint::apply(p, &o.paint, |t| o.col.get(t).copied().unwrap_or_else(|| if ranges.is_empty() { plain } else { part(t) }), |n| sl.filament(n as u32));
+            } else if !o.col.is_empty() { p = colorize(p, o.col.clone()); }
+            // Нефарбовану модель з одного філамента лишаємо звичайного кольору.
+            else if ranges.iter().any(|r| r.2.max(1) != ranges[0].2.max(1)) { p = colorize(p, (0..o.idx.len() / 3).map(part).collect()); }
             out.push(p);
         }
         for c in &o.uses { walk(ms, sl, c, m, cx.clone(), depth + 1, total, out)?; }
@@ -951,7 +1012,7 @@ fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
                     }).clone()
                 });
                 let uv = info.filter(|_| tex.is_some()).and_then(|t| r.read_tex_coords(t.tex_coord())).map(|i| i.into_f32().collect()).unwrap_or_default();
-                out.push(Part { name, color, hidden: false, pos, idx, vcol, uv, tex });
+                out.push(Part { name, color, hidden: false, pos, idx, vcol, uv, tex, base: None });
             }
         }
         for c in n.children() { node(c, m, bufs, path, cache, depth + 1, out); }

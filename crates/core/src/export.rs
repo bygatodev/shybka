@@ -66,7 +66,7 @@ fn body(p: &Part, m: Mat4) -> Body {
 }
 
 fn stl(w: &mut impl Write, parts: &[&Part], m: Mat4) -> io::Result<()> {
-    let b: Vec<Body> = parts.iter().map(|p| body(p, m)).collect();
+    let b: Vec<Body> = parts.iter().map(|p| body(p.solid(), m)).collect();
     let n: usize = b.iter().map(|b| b.idx.len() / 3).sum();
     let mut head = [0u8; 80];
     head[..6].copy_from_slice(b"Shybka");

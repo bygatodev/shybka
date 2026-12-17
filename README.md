@@ -12,6 +12,7 @@ The interface is in English and Ukrainian. It follows the Windows language and c
 
 - Opens 67 file types, from STL, 3MF and OBJ to STEP, IGES and FBX
 - Shows model previews instead of file icons in Windows Explorer
+- Shows the colors of 3MF models painted in Bambu Studio, OrcaSlicer and PrusaSlicer
 - Flips through the models in a folder with the arrow keys
 - Measures with a ruler that snaps to faces, edges, holes and corners
 - Cuts the model with a section plane and fills the cut
