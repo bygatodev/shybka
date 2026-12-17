@@ -282,7 +282,7 @@ impl App {
     }
     pub fn update_answer(&mut self, r: Result<Option<update::Info>, &'static str>, asked: bool) {
         // Поки людина вже завантажує, тиха відповідь нічого не міняє.
-        if matches!(self.upd, State::Loading(_)) { return; }
+        if matches!(self.upd, State::Loading(_) | State::Waiting(_)) { return; }
         match r {
             Ok(i) => {
                 save_setting("update_last", &now().to_string());
@@ -296,6 +296,7 @@ impl App {
     }
     pub fn update_ready(&mut self, ctx: &egui::Context, r: Result<PathBuf, &'static str>) {
         match r {
+            Ok(p) if crate::sys::others() > 0 => { self.others = (0, None); self.upd = State::Waiting(p); }
             Ok(p) if update::launch(&p, self.current.as_deref()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Ok(_) => self.upd = State::Failed("Не вдалося запустити оновлення"),
             Err(e) => self.upd = State::Failed(e),
@@ -333,7 +334,16 @@ impl App {
             ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{:.0}%", t * 100.0), FontId::proportional(12.0), p.dim);
             return;
         }
-        if self.action(ui, tr("Оновити та перезапустити"), W, true) {
+        // Інсталятор не замінить програму, поки відкрите хоч одне її вікно: кажемо про це до завантаження.
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(700);
+        if self.others.1.is_none_or(|t| t.elapsed() >= EVERY) { self.others = (crate::sys::others(), Some(std::time::Instant::now())); }
+        ui.ctx().request_repaint_after(EVERY);
+        let alone = self.others.0 == 0;
+        if !alone { ui.add(egui::Label::new(RichText::new(tf("Відкрито ще вікон Shybka: {}. Закрийте їх, щоб оновити програму.", &[&self.others.0])).size(12.0).color(p.warn)).wrap()); }
+        if self.action(ui, tr("Оновити та перезапустити"), W, alone) {
+            self.others = (crate::sys::others(), Some(std::time::Instant::now()));
+            if self.others.0 > 0 { return; }
+            if let State::Waiting(f) = self.upd.clone() { self.update_ready(ui.ctx(), Ok(f)); return; }
             self.upd = State::Loading(0.0);
             let tx = self.tx.clone();
             std::thread::spawn(move || {

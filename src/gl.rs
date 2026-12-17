@@ -27,11 +27,11 @@ void main(){
 }"#;
 const GRID_VS: &str = r#"uniform mat4 view, proj; uniform vec4 at; out vec2 q;
 void main(){ vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; q=c*at.w+at.xy; gl_Position=proj*view*vec4(q,at.z,1); }"#;
-const GRID_FS: &str = r#"in vec2 q; out vec4 o; uniform vec3 minor, major; uniform float unit; uniform vec4 at;
+const GRID_FS: &str = r#"in vec2 q; out vec4 o; uniform vec3 minor, major; uniform float unit, dim; uniform vec4 at;
 float g(vec2 p){ vec2 f=fwidth(p); vec2 a=abs(fract(p-.5)-.5)/max(f,1e-6); float d=max(f.x,f.y);
   return (1.-min(min(a.x,a.y),1.))*(1.-smoothstep(.15,.5,d)); }
 void main(){ float a=g(q/unit), b=g(q/(unit*10.)); float fade=1.-smoothstep(.25,1.,length(q-at.xy)/at.w);
-  o=vec4(mix(minor,major,b),max(a*.8,b)*fade); if(o.a<.004) discard; }"#;
+  o=vec4(mix(minor,major,b),max(a*.8,b)*fade*dim); if(o.a<.004) discard; }"#;
 
 /// Площина зрізу: чотирикутник навколо `c` з осями `a` та `b`.
 const CAP_VS: &str = r#"uniform mat4 view, proj; uniform vec3 c, a, b;
@@ -70,7 +70,8 @@ pub struct Frame {
     /// Прозорий фон: лише для знімків.
     pub clear: bool,
     pub bg: [f32; 3], pub edge: [f32; 3], pub minor: [f32; 3], pub major: [f32; 3], pub cap: [f32; 3],
-    pub grid: Option<(Vec4, f32)>,
+    /// Центр сітки та її низ, крок, непрозорість.
+    pub grid: Option<(Vec4, f32, f32)>,
     /// Центр тіні, її низ і півширина; висота моделі.
     pub shadow: Option<(Vec4, f32)>,
     pub visible: Vec<bool>,
@@ -520,7 +521,7 @@ impl Renderer {
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
-            if let Some((at, unit)) = f.grid {
+            if let Some((at, unit, dim)) = f.grid {
                 let p = &self.grid;
                 gl.use_program(Some(p.id));
                 m4(p, "view", &f.view);
@@ -529,6 +530,7 @@ impl Renderer {
                 v3(p, "minor", f.minor);
                 v3(p, "major", f.major);
                 gl.uniform_1_f32(p.loc.get("unit"), unit);
+                gl.uniform_1_f32(p.loc.get("dim"), dim);
                 gl.enable(glow::BLEND);
                 gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
                 gl.depth_mask(false);

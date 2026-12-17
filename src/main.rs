@@ -76,6 +76,22 @@ fn save_setting(name: &str, v: &str) {
     let _ = f.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(f, v);
 }
+/// Розмір вікна між запусками. Розгорнуте пам'ятає і свій звичайний розмір.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Win { size: Vec2, max: bool }
+impl Win {
+    const MIN: Vec2 = vec2(760.0, 460.0);
+    fn load() -> Win { Self::parse(&setting("window")) }
+    fn parse(s: &str) -> Win {
+        let mut it = s.split_whitespace();
+        let mut n = || it.next()?.parse::<f32>().ok().filter(|v| (1.0..20_000.0).contains(v));
+        let size = n().zip(n()).map_or(vec2(1180.0, 760.0), |(w, h)| vec2(w, h).max(Self::MIN));
+        Win { size, max: it.next() == Some("max") }
+    }
+    fn text(self) -> String { format!("{:.0} {:.0}{}", self.size.x, self.size.y, if self.max { " max" } else { "" }) }
+    /// Скільки влазить на екран разом із заголовком вікна й панеллю завдань.
+    fn fit(size: Vec2, screen: Vec2) -> Vec2 { size.min(screen - vec2(16.0, 88.0)).max(Self::MIN) }
+}
 fn rgb(c: Color32) -> [f32; 3] { [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0) }
 
 // ---------- фонове завантаження ----------
@@ -233,10 +249,32 @@ struct App {
     keep: Option<Keep>, frame: Option<(Frame, (i32, i32))>, shot: Option<(Shot, bool)>,
     quality: u8, gpus: Option<(String, String)>, gpus_asked: bool, gpu: u8, gpu_start: u8,
     previews: Previews, previews_asked: bool, repaired: bool,
-    upd: update::State, fresh: Option<update::Info>, auto: bool,
+    upd: update::State, fresh: Option<update::Info>, auto: bool, others: (usize, Option<Instant>),
+    win: Win, win_checked: bool,
 }
 
 impl App {
+    /// Запам'ятовує звичайний розмір вікна; на весь екран (F11) і згорнуте не рахуються.
+    fn watch_window(&mut self, ctx: &egui::Context) {
+        let v = ctx.input(|i| i.viewport().clone());
+        let (Some(r), Some(screen)) = (v.inner_rect, v.monitor_size) else { return };
+        if self.full || v.fullscreen == Some(true) || v.minimized == Some(true) || screen.x < 1.0 { return; }
+        self.win.max = v.maximized == Some(true);
+        if self.win.max { return; }
+        let z = ctx.zoom_factor();
+        if !self.win_checked {
+            self.win_checked = true;
+            // Минулого разу екран міг бути більший.
+            let fit = Win::fit(r.size() * z, screen * z) / z;
+            if fit.x + 1.0 < r.width() || fit.y + 1.0 < r.height() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((screen - fit - vec2(16.0, 88.0)) * 0.5).max(Vec2::ZERO).to_pos2()));
+                return;
+            }
+        }
+        // Під час виходу з повного екрана вікно ще мить велике.
+        if r.width() < screen.x || r.height() < screen.y { self.win.size = (r.size() * z).max(Win::MIN); }
+    }
     fn new(cc: &eframe::CreationContext<'_>, tx: Sender<Msg>, rx: Receiver<Msg>, loading: Option<String>) -> Result<Self, String> {
         let _ = CTX.set(cc.egui_ctx.clone());
         let mut f = egui::FontDefinitions::empty();
@@ -257,7 +295,8 @@ impl App {
             keep: None, frame: None, shot: None,
             quality: setting("quality").parse().ok().filter(|q| *q < 3).unwrap_or(1), gpus: None, gpus_asked: false, gpu, gpu_start: gpu,
             previews: Previews::Unknown, previews_asked: false, repaired: sys::repaired(),
-            upd: update::State::Idle, fresh: None, auto: setting("updates") != "off",
+            upd: update::State::Idle, fresh: None, auto: setting("updates") != "off", others: (0, None),
+            win: Win::load(), win_checked: false,
         };
         app.style(&cc.egui_ctx);
         app.ren.lock().unwrap().set_quality(app.quality);
@@ -577,12 +616,12 @@ impl App {
         let floor = lo.z - rad * 0.002;
         let unit = 10f32.powf((self.cam.mm_per_px(h) * 24.0).log10().ceil());
         let any = self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| i.visible));
-        // Знизу тінь лягала б поверх моделі й затемнювала її.
+        // Знизу тінь лягала б поверх моделі й затемнювала її, а лінії сітки вдвічі прозоріші.
         let below = if self.cam.ortho { self.cam.back().z < 0.0 } else { self.cam.eye().z < floor };
         let frame = Frame {
             clear: false, model: self.model(), view: self.cam.view(), proj: self.cam.proj(self.aspect, rad), ortho: self.cam.ortho, mode: self.mode, gray: self.gray, cut: self.cut(),
             bg: rgb(p.bg), edge: if self.light() { [0.12, 0.12, 0.12] } else { [0.03, 0.03, 0.03] }, minor: rgb(p.grid), major: rgb(p.major), cap: if self.light() { [0.60, 0.60, 0.59] } else { [0.46, 0.46, 0.455] },
-            grid: self.grid.then_some((glam::vec4(self.cam.target.x, self.cam.target.y, floor, self.cam.floor_size(rad)), unit)),
+            grid: self.grid.then_some((glam::vec4(self.cam.target.x, self.cam.target.y, floor, self.cam.floor_size(rad)), unit, if below { 0.5 } else { 1.0 })),
             shadow: (self.grid && any && !below && self.section.is_none() && self.mode != Mode::Wire).then(|| {
                 let s = hi - lo;
                 (glam::vec4(mid.x, mid.y, floor, s.x.max(s.y) * 0.62 + rad * 0.12), s.z)
@@ -1146,6 +1185,7 @@ impl eframe::App for App {
         if let Some(gl) = frame.gl().cloned() { self.messages(ctx, &gl); self.take_shot(ctx, &gl); }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) { self.open(ctx, p); }
         self.keys(ctx);
+        self.watch_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.scene(ui));
         // На весь екран лишається сама модель; панелі повертаються, коли курсор біля них.
         let full = self.full;
@@ -1157,6 +1197,21 @@ impl eframe::App for App {
         self.toast(ctx);
         if low || self.section.is_some() { self.bottom(ctx); }
         self.center(ctx);
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { save_setting("window", &self.win.text()); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn window_size_survives() {
+        let w = Win { size: vec2(1400.0, 900.0), max: true };
+        assert_eq!(Win::parse(&w.text()), w);
+        for s in ["", "abc", "NaN 5", "-3 900", "1400"] { assert_eq!(Win::parse(s), Win { size: vec2(1180.0, 760.0), max: false }, "{s}"); }
+        assert_eq!(Win::parse("100 100").size, Win::MIN);
+        assert_eq!(Win::fit(vec2(2400.0, 1300.0), vec2(1366.0, 768.0)), vec2(1350.0, 680.0));
+        assert_eq!(Win::fit(vec2(1180.0, 600.0), vec2(1920.0, 1080.0)), vec2(1180.0, 600.0));
     }
 }
 
@@ -1170,8 +1225,9 @@ fn main() {
     let name = arg.as_deref().map(fname);
     if let Some(p) = arg { start(&tx, p); }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 };
+    let win = Win::load();
     let opt = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([760.0, 460.0]).with_icon(icon).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size(win.size).with_maximized(win.max).with_min_inner_size(Win::MIN).with_icon(icon).with_drag_and_drop(true),
         centered: true,
         renderer: eframe::Renderer::Glow,
         ..Default::default()

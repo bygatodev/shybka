@@ -103,6 +103,7 @@ const WORDS: &[(&str, &str)] = &[
     // оновлення
     ("Є нова версія {}. Оновити можна в налаштуваннях", "Version {} is available. You can update in settings"), ("Нова версія {}", "New version {}"), ("Найновіша версія", "Up to date"),
     ("Перевіряти раз на день", "Check once a day"), ("Перевірити зараз", "Check now"), ("Оновити та перезапустити", "Update and restart"), ("Не вдалося запустити оновлення", "Could not start the update"),
+    ("Відкрито ще вікон Shybka: {}. Закрийте їх, щоб оновити програму.", "Other Shybka windows open: {}. Close them to update the app."),
     ("Немає зв'язку з GitHub", "Cannot reach GitHub"), ("Оновлення має неправильний підпис", "The update has a wrong signature"), ("Не вдалося зберегти оновлення на диск", "Could not save the update to disk"),
     ("Не вдалося завантажити оновлення", "Could not download the update"), ("Завантажений файл пошкоджений, його видалено", "The downloaded file was damaged and has been deleted"),
     // помилки

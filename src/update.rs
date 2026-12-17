@@ -15,8 +15,9 @@ impl Info {
     /// Що нового, мовою інтерфейсу.
     pub fn notes(&self) -> &[String] { if crate::lang::english() { &self.en } else { &self.uk } }
 }
+/// `Waiting` - інсталятор уже завантажено, але відкрито інші вікна програми.
 #[derive(Clone, PartialEq)]
-pub enum State { Idle, Checking, Latest, Ready, Loading(f32), Failed(&'static str) }
+pub enum State { Idle, Checking, Latest, Ready, Loading(f32), Waiting(PathBuf), Failed(&'static str) }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 || !s.is_ascii() { return None; }

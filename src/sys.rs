@@ -15,6 +15,36 @@ pub fn restart(file: Option<&Path>) -> bool {
     c.spawn().is_ok()
 }
 
+/// Скільки ще вікон цієї ж програми відкрито. Кожне вікно - окремий процес.
+#[cfg(windows)]
+pub fn others() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn each(w: HWND, out: LPARAM) -> i32 {
+        let mut pid = 0;
+        if IsWindowVisible(w) != 0 { GetWindowThreadProcessId(w, &mut pid); }
+        let v = &mut *(out as *mut Vec<u32>);
+        if pid != 0 && pid != std::process::id() && !v.contains(&pid) { v.push(pid); }
+        1
+    }
+    let path = |pid| unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let (mut b, mut n) = ([0u16; 1024], 1024u32);
+        let ok = QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n) != 0;
+        CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&b[..n as usize]).to_lowercase())
+    };
+    let Some(me) = path(std::process::id()) else { return 0 };
+    let mut pids: Vec<u32> = vec![];
+    unsafe { EnumWindows(Some(each), &mut pids as *mut _ as LPARAM); }
+    pids.into_iter().filter(|p| path(*p).as_ref() == Some(&me)).count()
+}
+/// Для перевірки вигляду: число у файлі, на який вказує SHYBKA_OTHERS.
+#[cfg(not(windows))]
+pub fn others() -> usize { std::env::var_os("SHYBKA_OTHERS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0) }
+
 /// Економна й потужна відеокарти. Якщо карта одна, друга назва порожня.
 #[cfg(windows)]
 pub fn gpus() -> (String, String) {

@@ -3121,7 +3121,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shybka"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ed25519-compact",
  "eframe",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "shybka-cad"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -3151,7 +3151,7 @@ dependencies = [
 
 [[package]]
 name = "shybka-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "shybka-preview"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "windows",
  "winreg",
@@ -3178,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "shybka-thumb"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "shybka-core",
  "windows",
