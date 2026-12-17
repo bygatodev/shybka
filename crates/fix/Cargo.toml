@@ -1,0 +1,17 @@
+[package]
+name = "shybka-preview"
+version = "0.8.0"
+edition = "2021"
+authors = ["gato"]
+license = "Apache-2.0"
+description = "Знаходить, чому Провідник не показує прев'ю моделей, і лагодить"
+
+[lib]
+name = "shybka_preview"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"

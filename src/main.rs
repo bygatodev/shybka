@@ -1,0 +1,1184 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod camera;
+mod gl;
+mod icons;
+mod lang;
+mod panels;
+mod slicer;
+mod sys;
+mod update;
+
+use camera::Camera;
+use eframe::egui_glow;
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Margin, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use gl::{Frame, Mode, Renderer};
+use glam::{Mat4, Vec3};
+use icons::Icon;
+use lang::{msg, tf, tr};
+use panels::{Menu, Previews, Shot};
+use slicer::Slicer;
+use shybka_core::load::{self, Loaded, Part};
+use shybka_core::mesh::{self, Stats};
+use shybka_core::feature::{between, Feature, Kind, Topo, Unit};
+use shybka_core::formats;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+// ---------- кольори ----------
+
+struct Pal { bg: Color32, grid: Color32, major: Color32, panel: Color32, border: Color32, text: Color32, dim: Color32, accent: Color32, hover: Color32, icon: Color32, warn: Color32 }
+const fn c(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
+use c as c3;
+static DARK: Pal = Pal { bg: c(54, 54, 56), grid: c(68, 68, 70), major: c(86, 86, 88), panel: c(41, 41, 43), border: c(74, 74, 77), text: c(234, 234, 232), dim: c(168, 168, 166), accent: c(255, 204, 0), hover: c(62, 62, 65), icon: c(220, 220, 217), warn: c(255, 144, 104) };
+static NIGHT: Pal = Pal { bg: c(46, 52, 64), grid: c(59, 65, 76), major: c(76, 83, 96), panel: c(36, 41, 51), border: c(66, 74, 90), text: c(228, 232, 240), dim: c(156, 165, 182), accent: c(255, 204, 0), hover: c(56, 64, 79), icon: c(212, 219, 232), warn: c(255, 144, 104) };
+static LIGHT: Pal = Pal { bg: c(232, 232, 230), grid: c(212, 212, 210), major: c(188, 188, 185), panel: c(252, 252, 251), border: c(210, 210, 207), text: c(32, 32, 32), dim: c(98, 98, 96), accent: c(180, 126, 0), hover: c(236, 236, 233), icon: c(62, 62, 62), warn: c(184, 62, 20) };
+/// Заливка увімкнених кнопок в обох темах і чорнило поверх неї.
+const YELLOW: Color32 = c(255, 204, 0);
+const ON_YELLOW: Color32 = c(26, 24, 16);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Theme { Dark, Night, Light }
+impl Theme {
+    const ALL: [(Theme, &'static str, Icon); 3] = [(Theme::Dark, "Темна", Icon::Dark), (Theme::Night, "Нічна", Icon::Night), (Theme::Light, "Світла", Icon::Light)];
+    const SMALL: [&'static str; 3] = ["темна", "нічна", "світла"];
+    fn index(self) -> usize { Self::ALL.iter().position(|t| t.0 == self).unwrap_or(0) }
+    fn load() -> Theme {
+        let s = setting("theme");
+        Self::ALL.iter().find(|t| t.1 == s.trim()).map_or(Theme::Dark, |t| t.0)
+    }
+    fn save(self) { save_setting("theme", Self::ALL[self.index()].1); }
+}
+fn setting_file(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    Some(dir.join("Shybka").join(format!("{name}.txt")))
+}
+fn setting(name: &str) -> String { setting_file(name).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().trim().to_string() }
+fn path_list(name: &str) -> Vec<PathBuf> { setting(name).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect() }
+fn save_paths(name: &str, v: &[PathBuf]) { save_setting(name, &v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n")); }
+/// Шукає слайсери й додає програми, вказані вручну. `asked` - користувач сам попросив пошук.
+fn find_apps(tx: &Sender<Msg>, asked: bool) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut list = slicer::find();
+        for p in path_list("apps") { if p.is_file() && !list.iter().any(|s| s.exe == p) { list.push(Slicer::custom(p)); } }
+        let exes: Vec<PathBuf> = list.iter().map(|s| s.exe.clone()).collect();
+        post(&tx, Msg::Slicers(list, asked));
+        for p in exes { if let Some(i) = slicer::icon(&p) { post(&tx, Msg::Icon(p, i)); } }
+    });
+}
+/// Якщо записати не вдалося, вибір просто не запам'ятається.
+fn save_setting(name: &str, v: &str) {
+    let Some(f) = setting_file(name) else { return };
+    let _ = f.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(f, v);
+}
+fn rgb(c: Color32) -> [f32; 3] { [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0) }
+
+// ---------- фонове завантаження ----------
+
+enum Msg {
+    Loaded { gen: u64, path: PathBuf, res: Result<(Vec<Arc<Part>>, usize), String>, ms: u128 },
+    Refined { gen: u64, i: usize, part: Option<Arc<Part>>, lines: Vec<[f32; 3]>, lod: [Vec<u32>; 2], chunks: Vec<mesh::Chunk>, outward: bool, stats: Stats, edges: bool },
+    Folder { gen: u64, files: Vec<PathBuf> },
+    Topo { gen: u64, i: usize, topo: Arc<Topo> },
+    Open(PathBuf),
+    Slicers(Vec<Slicer>, bool),
+    Icon(PathBuf, Vec<u8>),
+    Custom(PathBuf),
+    /// Файл моделі змінила інша програма.
+    Changed { gen: u64 },
+    Note(String, bool),
+    Gpus((String, String)),
+    Previews(i32, bool),
+    /// Відповідь про нову версію; друге - чи питала сама людина.
+    Update(Result<Option<update::Info>, &'static str>, bool),
+    Fetching(f32),
+    Fetched(Result<PathBuf, &'static str>),
+}
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Сусідні моделі теки, прочитані наперед: стрілки перемикають миттєво.
+struct Ready { path: PathBuf, stamp: Stamp, parts: Vec<Arc<Part>>, skipped: usize }
+type Stamp = (Option<std::time::SystemTime>, u64);
+static READY: Mutex<Vec<Ready>> = Mutex::new(vec![]);
+fn stamp(p: &Path) -> Stamp { std::fs::metadata(p).map(|m| (m.modified().ok(), m.len())).unwrap_or_default() }
+fn take_ready(p: &Path) -> Option<(Vec<Arc<Part>>, usize)> {
+    let now = stamp(p);
+    let mut r = READY.lock().ok()?;
+    let i = r.iter().position(|x| x.path == p)?;
+    let x = r.remove(i);
+    (x.stamp == now).then_some((x.parts, x.skipped))
+}
+/// Читаємо лише невеликі файли, щоб не займати пам'ять на слабких комп'ютерах.
+fn prepare(files: &[PathBuf], cur: &Path, stale: impl Fn() -> bool) {
+    const MAX_FILE: u64 = 25 << 20;
+    const MAX_TRIS: usize = 1_500_000;
+    let Some(at) = files.iter().position(|f| f == cur) else { return };
+    let n = files.len();
+    let near = [&files[(at + 1) % n], &files[(at + n - 1) % n]];
+    if let Ok(mut r) = READY.lock() { r.retain(|x| near.contains(&&x.path)); }
+    for p in near {
+        if stale() || p == cur { return; }
+        let now = stamp(p);
+        if now.1 > MAX_FILE || READY.lock().is_ok_and(|r| r.iter().any(|x| x.path == *p && x.stamp == now)) { continue; }
+        let Ok(Ok(l)) = std::panic::catch_unwind(|| mesh::background(|| load::load(p))) else { continue };
+        if stale() || l.parts.iter().map(Part::tris).sum::<usize>() > MAX_TRIS { continue; }
+        if let Ok(mut r) = READY.lock() { r.push(Ready { path: p.clone(), stamp: now, parts: l.parts.into_iter().map(Arc::new).collect(), skipped: l.skipped }); }
+    }
+}
+
+fn post(tx: &Sender<Msg>, m: Msg) {
+    let _ = tx.send(m);
+    if let Some(c) = CTX.get() { c.request_repaint(); }
+}
+
+fn start(tx: &Sender<Msg>, path: PathBuf) {
+    let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let tx = tx.clone();
+    // Великий стек: деякі формати мають дуже глибоку вкладеність.
+    let _ = std::thread::Builder::new().stack_size(128 << 20).spawn(move || {
+        let stale = || GEN.load(Ordering::SeqCst) != gen;
+        let t = Instant::now();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let seen = stamp(&path);
+        let res = match take_ready(&path) {
+            Some(r) => Ok(r),
+            None => std::panic::catch_unwind(|| load::load(&path)).unwrap_or_else(|_| Err("Файл пошкоджений".into()))
+                .map(|l: Loaded| (l.parts.into_iter().map(Arc::new).collect::<Vec<_>>(), l.skipped)),
+        };
+        if stale() { return; }
+        let parts = res.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+        post(&tx, Msg::Loaded { gen, path: path.clone(), res, ms: t.elapsed().as_millis() });
+        let mut files: Vec<PathBuf> = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
+            .map(|e| e.path()).filter(|p| formats::reader(&load::ext(p)).is_some() && p.is_file()).collect();
+        files.sort_by_cached_key(|p| natural(&fname(p)));
+        post(&tx, Msg::Folder { gen, files: files.clone() });
+        for (i, p) in parts.into_iter().enumerate() {
+            if stale() { return; }
+            let a = mesh::background(|| mesh::analyze(&p));
+            let part = a.welded.map(|(pos, idx)| Arc::new(Part { name: p.name.clone(), color: p.color, hidden: p.hidden, pos, idx, ..Default::default() }));
+            drop(p);
+            post(&tx, Msg::Refined { gen, i, part, lines: a.lines, lod: a.lod, chunks: a.chunks, outward: a.outward, stats: a.stats, edges: a.edges_known });
+        }
+        prepare(&files, &path, stale);
+        // Далі стежимо, чи не зберегла файл інша програма. Чекаємо, поки вона допише.
+        let mut fresh = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if stale() { return; }
+            let now = stamp(&path);
+            if now == seen || now == Stamp::default() { fresh = None; continue; }
+            if fresh == Some(now) { post(&tx, Msg::Changed { gen }); return; }
+            fresh = Some(now);
+        }
+    });
+}
+fn fname(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+/// «деталь2» іде перед «деталь10».
+fn natural(s: &str) -> Vec<(u64, String)> {
+    let mut out = vec![];
+    let mut it = s.to_lowercase().chars().collect::<Vec<_>>().into_iter().peekable();
+    while it.peek().is_some() {
+        let (mut n, mut t) = (0u64, String::new());
+        while let Some(d) = it.next_if(|c| !c.is_ascii_digit()) { t.push(d); }
+        while let Some(d) = it.next_if(|c| c.is_ascii_digit()) { n = n.saturating_mul(10).saturating_add(d as u64 - 48); }
+        out.push((n, t));
+    }
+    // Спершу текст, потім число.
+    let mut k: Vec<(u64, String)> = vec![];
+    for (n, t) in out { k.push((0, t)); k.push((n, String::new())); }
+    k
+}
+fn pick_file(tx: &Sender<Msg>, dir: Option<PathBuf>) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut d = rfd::FileDialog::new().add_filter(tr("Усі 3D-моделі"), &formats::all().collect::<Vec<_>>()).set_title(tr("Відкрити модель"));
+        for (name, _, ext) in formats::GROUPS { d = d.add_filter(tr(name), ext); }
+        if let Some(p) = dir { d = d.set_directory(p); }
+        if let Some(p) = d.pick_file() { post(&tx, Msg::Open(p)); }
+    });
+}
+
+// ---------- програма ----------
+
+struct Item { part: Arc<Part>, visible: bool, bounds: mesh::Bounds, tris: usize, stats: Option<Stats>, edges: bool }
+struct Doc { path: PathBuf, items: Vec<Item>, ms: u128, skipped: usize, lo: Vec3, hi: Vec3 }
+#[derive(Clone, Copy)]
+struct Section { axis: usize, t: f32, flip: bool }
+
+/// Елемент, вибраний лінійкою: номер тіла та елемент у його координатах.
+#[derive(Clone)]
+struct Pick { part: usize, f: Feature }
+
+/// Що лишається на місці, коли та сама модель перечитується.
+struct Keep { path: PathBuf, cam: Camera, section: Option<Section>, y_up: bool, visible: Vec<bool>, size: f32, auto: bool }
+
+struct App {
+    rx: Receiver<Msg>, tx: Sender<Msg>,
+    ren: Arc<Mutex<Renderer>>,
+    doc: Option<Doc>, error: Option<(String, String)>, loading: Option<String>,
+    files: Vec<PathBuf>, current: Option<PathBuf>,
+    cam: Camera, anim: Option<(Camera, Camera, f64)>,
+    mode: Mode, theme: Theme, gray: bool, grid: bool, y_up: bool, panel: bool,
+    section: Option<Section>, measuring: bool, full: bool,
+    topo: HashMap<usize, Arc<Topo>>, topo_asked: HashSet<usize>,
+    hover: Option<Pick>, sel: Vec<Pick>, marks: Arc<gl::Marks>, slow_pick: bool, last_mouse: (Option<Pos2>, Option<Camera>),
+    apps: Vec<Slicer>, hidden: Vec<PathBuf>, last_app: PathBuf, fav: PathBuf, app_icons: HashMap<PathBuf, egui::TextureHandle>, menu: Menu, show_hidden: bool, scanning: bool, toast: Option<(String, bool, Instant)>,
+    fit_next: bool, aspect: f32,
+    keep: Option<Keep>, frame: Option<(Frame, (i32, i32))>, shot: Option<(Shot, bool)>,
+    quality: u8, gpus: Option<(String, String)>, gpus_asked: bool, gpu: u8, gpu_start: u8,
+    previews: Previews, previews_asked: bool, repaired: bool,
+    upd: update::State, fresh: Option<update::Info>, auto: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, tx: Sender<Msg>, rx: Receiver<Msg>, loading: Option<String>) -> Result<Self, String> {
+        let _ = CTX.set(cc.egui_ctx.clone());
+        let mut f = egui::FontDefinitions::empty();
+        f.font_data.insert("r".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/ui-400.ttf"))));
+        f.font_data.insert("b".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/ui-600.ttf"))));
+        f.families.insert(FontFamily::Proportional, vec!["r".into()]);
+        f.families.insert(FontFamily::Monospace, vec!["r".into()]);
+        f.families.insert(FontFamily::Name("b".into()), vec!["b".into()]);
+        cc.egui_ctx.set_fonts(f);
+        let gl = cc.gl.as_ref().ok_or(tr("OpenGL недоступний"))?;
+        let gpu = sys::gpu();
+        let mut app = App {
+            ren: Arc::new(Mutex::new(Renderer::new(gl)?)), rx, tx,
+            doc: None, error: None, loading, files: vec![], current: None,
+            cam: Camera::new(), anim: None, mode: Mode::Edges, theme: Theme::load(), gray: false, grid: true, y_up: false, panel: true,
+            section: None, measuring: false, full: false, topo: HashMap::new(), topo_asked: HashSet::new(),
+            hover: None, sel: vec![], marks: Arc::new(gl::Marks { id: 0, hover: vec![], sel: vec![] }), slow_pick: false, last_mouse: (None, None), apps: vec![], hidden: path_list("apps-hidden"), last_app: PathBuf::from(setting("slicer")), fav: PathBuf::from(setting("favorite")), app_icons: HashMap::new(), menu: Menu::None, show_hidden: false, scanning: false, toast: None, fit_next: false, aspect: 1.5,
+            keep: None, frame: None, shot: None,
+            quality: setting("quality").parse().ok().filter(|q| *q < 3).unwrap_or(1), gpus: None, gpus_asked: false, gpu, gpu_start: gpu,
+            previews: Previews::Unknown, previews_asked: false, repaired: sys::repaired(),
+            upd: update::State::Idle, fresh: None, auto: setting("updates") != "off",
+        };
+        app.style(&cc.egui_ctx);
+        app.ren.lock().unwrap().set_quality(app.quality);
+        find_apps(&app.tx, false);
+        app.previews_at_start();
+        app.updates_at_start();
+        Ok(app)
+    }
+    fn light(&self) -> bool { self.theme == Theme::Light }
+    fn pal(&self) -> &'static Pal { match self.theme { Theme::Dark => &DARK, Theme::Night => &NIGHT, Theme::Light => &LIGHT } }
+    fn style(&self, ctx: &egui::Context) {
+        let p = self.pal();
+        let mut v = if self.light() { egui::Visuals::light() } else { egui::Visuals::dark() };
+        v.override_text_color = Some(p.text);
+        v.window_fill = p.panel;
+        v.panel_fill = p.bg;
+        v.window_stroke = Stroke::new(1.0_f32, p.border);
+        v.popup_shadow = egui::Shadow::NONE;
+        v.selection.bg_fill = p.accent;
+        v.slider_trailing_fill = true;
+        v.extreme_bg_color = p.hover;
+        v.widgets.inactive.bg_fill = p.border;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+        // Тема не залежить від налаштувань Windows.
+        ctx.set_theme(if self.light() { egui::Theme::Light } else { egui::Theme::Dark });
+        ctx.all_styles_mut(|s| {
+            s.visuals = v.clone();
+            s.interaction.selectable_labels = false;
+            s.interaction.tooltip_delay = 0.35;
+            s.animation_time = 0.0;
+            for (_, f) in s.text_styles.iter_mut() { f.size = 13.0; }
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.light() { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+    }
+    fn open(&mut self, ctx: &egui::Context, p: PathBuf) {
+        self.keep = None;
+        self.loading = Some(fname(&p));
+        self.current = Some(p.clone());
+        start(&self.tx, p);
+        ctx.request_repaint();
+    }
+    /// Перечитує ту саму модель, не збиваючи вигляду. `auto` - файл змінила інша програма.
+    fn reload(&mut self, ctx: &egui::Context, auto: bool) {
+        let Some(p) = self.current.clone() else { return };
+        let keep = self.doc.as_ref().filter(|d| d.path == p).map(|d| Keep { path: p.clone(), cam: self.cam, section: self.section, y_up: self.y_up, visible: d.items.iter().map(|i| i.visible).collect(), size: self.radius(), auto });
+        self.open(ctx, p);
+        if keep.is_some() && auto { self.loading = None; }
+        self.keep = keep;
+    }
+    fn step(&mut self, ctx: &egui::Context, d: isize) {
+        let n = self.files.len() as isize;
+        if n < 2 { return; }
+        let at = self.files.iter().position(|f| Some(f) == self.current.as_ref()).unwrap_or(0) as isize;
+        let p = self.files[(at + d).rem_euclid(n) as usize].clone();
+        self.open(ctx, p);
+    }
+    fn messages(&mut self, ctx: &egui::Context, gl: &eframe::glow::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            let now = GEN.load(Ordering::SeqCst);
+            match m {
+                Msg::Open(p) => self.open(ctx, p),
+                Msg::Slicers(list, asked) => {
+                    self.scanning = false;
+                    if asked {
+                        let new = list.iter().filter(|a| !self.apps.iter().any(|b| b.exe == a.exe)).count();
+                        let text = if new > 0 { tf("Знайдено нових програм: {}", &[&new]) } else { tr(if list.is_empty() { "Слайсерів не знайдено" } else { "Нових програм немає" }).into() };
+                        self.toast = Some((text, false, Instant::now()));
+                    }
+                    self.apps = list;
+                }
+                Msg::Icon(p, px) => { self.app_icons.insert(p, ctx.load_texture("app", egui::ColorImage::from_rgba_unmultiplied([32, 32], &px), egui::TextureOptions::LINEAR)); }
+                Msg::Custom(exe) => {
+                    self.hidden.retain(|h| *h != exe);
+                    save_paths("apps-hidden", &self.hidden);
+                    if !self.apps.iter().any(|s| s.exe == exe) {
+                        let mut own = path_list("apps");
+                        own.push(exe.clone());
+                        save_paths("apps", &own);
+                        self.apps.push(Slicer::custom(exe.clone()));
+                        if let Some(i) = slicer::icon(&exe) { post(&self.tx, Msg::Icon(exe, i)); }
+                    }
+                    self.menu = Menu::Apps;
+                }
+                Msg::Changed { gen } if gen == now => self.reload(ctx, true),
+                Msg::Note(t, bad) => self.say(t, bad),
+                Msg::Gpus(g) => self.gpus = Some(g),
+                Msg::Previews(c, asked) => self.previews_answer(c, asked),
+                Msg::Update(r, asked) => self.update_answer(r, asked),
+                Msg::Fetching(t) => self.upd = update::State::Loading(t),
+                Msg::Fetched(r) => self.update_ready(ctx, r),
+                Msg::Loaded { gen, path, res, ms } if gen == now => {
+                    self.loading = None;
+                    let keep = self.keep.take().filter(|k| k.path == path);
+                    if let (Some(Keep { auto: true, .. }), Err(e)) = (&keep, &res) {
+                        // Файл ще не дописано або зіпсовано: показуємо попередню модель і чекаємо на нову зміну.
+                        self.say(msg(e), true);
+                        continue;
+                    }
+                    self.clear_marks();
+                    self.topo.clear();
+                    self.topo_asked.clear();
+                    self.section = None;
+                    self.y_up = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - Shybka", fname(&path))));
+                    self.current = Some(path.clone());
+                    let res = res.and_then(|(parts, skipped)| {
+                        self.ren.lock().unwrap().set(gl, &parts).map_err(|e| tf("Відеокарта не прийняла модель: {}", &[&e]))?;
+                        Ok((parts, skipped))
+                    });
+                    match res {
+                        Ok((parts, skipped)) => {
+                            self.error = None;
+                            let mut items: Vec<Item> = parts.into_iter().map(|p| Item { visible: !p.hidden, bounds: mesh::bounds(&p), tris: p.tris(), part: p, stats: None, edges: true }).collect();
+                            if items.iter().all(|i| !i.visible) { items.iter_mut().for_each(|i| i.visible = true); }
+                            if let Some(k) = keep.as_ref().filter(|k| k.visible.len() == items.len()) { for (i, v) in items.iter_mut().zip(&k.visible) { i.visible = *v; } }
+                            if let Some(k) = &keep { self.y_up = k.y_up; }
+                            self.doc = Some(Doc { path, items, ms, skipped, lo: Vec3::ZERO, hi: Vec3::ZERO });
+                            self.rebound();
+                            (self.cam.yaw, self.cam.pitch) = camera::HOME;
+                            self.anim = None;
+                            self.fit_next = true;
+                            if let Some(k) = keep {
+                                self.section = k.section;
+                                // Модель стала зовсім іншою за розміром: старий ракурс її не покаже.
+                                if (0.4..2.5).contains(&(self.radius() / k.size)) { (self.cam, self.fit_next) = (k.cam, false); }
+                                if k.auto { self.say(tr("Модель оновлено").into(), false); }
+                            }
+                        }
+                        Err(e) => {
+                            self.doc = None;
+                            self.ren.lock().unwrap().clear(gl);
+                            self.error = Some((fname(&path), e));
+                        }
+                    }
+                }
+                Msg::Refined { gen, i, part, lines, lod, chunks, outward, stats, edges } if gen == now => {
+                    self.ren.lock().unwrap().refine(gl, i, part.as_deref(), &lines, &lod, chunks, outward);
+                    if let Some(it) = self.doc.as_mut().and_then(|d| d.items.get_mut(i)) {
+                        it.stats = Some(stats);
+                        it.edges = edges;
+                        if let Some(p) = part { it.part = p; }
+                    }
+                }
+                Msg::Topo { gen, i, topo } if gen == now => { self.topo.insert(i, topo); self.last_mouse = (None, None); }
+                Msg::Folder { gen, files } if gen == now => self.files = files,
+                _ => {}
+            }
+        }
+    }
+    fn model(&self) -> Mat4 { if self.y_up { Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) } else { Mat4::IDENTITY } }
+    /// Межі видимих тіл з урахуванням орієнтації.
+    fn rebound(&mut self) {
+        let m = self.model();
+        let Some(d) = &mut self.doc else { return };
+        let any = d.items.iter().any(|i| i.visible);
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for i in d.items.iter().filter(|i| i.visible || !any) {
+            let (a, b) = (m.transform_point3(i.bounds.0), m.transform_point3(i.bounds.1));
+            lo = lo.min(a).min(b);
+            hi = hi.max(a).max(b);
+        }
+        (d.lo, d.hi) = (lo, hi);
+    }
+    fn radius(&self) -> f32 { self.doc.as_ref().map_or(100.0, |d| ((d.hi - d.lo).length() * 0.5).max(1e-3)) }
+    fn go(&mut self, ctx: &egui::Context, to: Camera) {
+        self.anim = Some((self.cam, to, ctx.input(|i| i.time)));
+        ctx.request_repaint();
+    }
+    fn fitted(&self, yaw: f32, pitch: f32) -> Camera {
+        let mut c = Camera { yaw, pitch, ..self.cam };
+        if let Some(d) = &self.doc { c.fit((d.lo + d.hi) * 0.5, (d.hi - d.lo) * 0.5, self.aspect); }
+        c
+    }
+    fn look(&mut self, ctx: &egui::Context, dir: Vec3) {
+        use std::f32::consts::FRAC_PI_2 as Q;
+        let (yaw, pitch) = if dir.x == 0.0 && dir.y == 0.0 { (-Q, (Q - 0.0005) * dir.z) } else { (dir.y.atan2(dir.x), (dir.z / dir.length()).asin()) };
+        let to = self.fitted(yaw, pitch);
+        self.go(ctx, to);
+    }
+    fn cut(&self) -> Option<glam::Vec4> {
+        let (s, d) = (self.section?, self.doc.as_ref()?);
+        let mut n = Vec3::ZERO;
+        n[s.axis] = if s.flip { -1.0 } else { 1.0 };
+        let at = d.lo[s.axis] + (d.hi[s.axis] - d.lo[s.axis]) * s.t;
+        Some(n.extend(at * n[s.axis]))
+    }
+    /// Найближче влучання: номер тіла, трикутник, точка у світі.
+    fn pick(&self, x: f32, y: f32, h: f32) -> Option<(usize, usize, Vec3)> {
+        let d = self.doc.as_ref()?;
+        let (o, dir) = self.cam.ray(x, y, h, self.radius());
+        let m = self.model();
+        let inv = m.inverse();
+        let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(dir));
+        let cut = self.cut();
+        let keep = |p: Vec3| cut.is_none_or(|c| m.transform_point3(p).dot(c.truncate()) <= c.w);
+        let (i, (k, t)) = d.items.iter().enumerate().filter(|i| i.1.visible)
+            .filter_map(|(n, i)| mesh::pick(&i.part, lo, ld, keep).map(|h| (n, h))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+        Some((i, t, o + dir * k))
+    }
+    fn clear_marks(&mut self) { self.hover = None; self.sel.clear(); self.remark(); }
+    fn remark(&mut self) {
+        let soup = |f: &Feature| f.tris.iter().map(|v| v.as_vec3().to_array()).collect::<Vec<_>>();
+        self.marks = Arc::new(gl::Marks { id: self.marks.id + 1, hover: self.hover.as_ref().map_or(vec![], |p| soup(&p.f)), sel: self.sel.iter().flat_map(|p| soup(&p.f)).collect() });
+    }
+    /// Елемент під курсором. Сусідство граней рахується один раз на тіло, у фоні.
+    fn element(&mut self, x: f32, y: f32, h: f32, free: bool) -> Option<Pick> {
+        let (i, t, hit) = self.pick(x, y, h)?;
+        let Some(topo) = self.topo.get(&i).cloned() else {
+            if self.topo_asked.insert(i) {
+                let (tx, part, gen) = (self.tx.clone(), self.doc.as_ref()?.items[i].part.clone(), GEN.load(Ordering::SeqCst));
+                std::thread::spawn(move || post(&tx, Msg::Topo { gen, i, topo: Arc::new(mesh::background(|| Topo::new(&part))) }));
+            }
+            return None;
+        };
+        let p = self.model().inverse().transform_point3(hit).as_dvec3();
+        Some(Pick { part: i, f: topo.feature(t, p, (self.cam.mm_per_px(h) * 7.0) as f64, free) })
+    }
+    fn measure_input(&mut self, ctx: &egui::Context, r: &egui::Response, rect: Rect) {
+        ctx.set_cursor_icon(CursorIcon::Crosshair);
+        let Some(p) = r.hover_pos() else { if self.hover.take().is_some() { self.remark(); } return };
+        let (x, y, h) = (p.x - rect.center().x, rect.center().y - p.y, rect.height());
+        let free = ctx.input(|i| i.modifiers.shift);
+        let moved = self.last_mouse != (Some(p), Some(self.cam));
+        // На дуже важких моделях шукаємо лише під час клацання.
+        if (moved && !self.slow_pick && !r.dragged()) || r.clicked() {
+            let t = Instant::now();
+            self.hover = self.element(x, y, h, free);
+            self.slow_pick = t.elapsed().as_millis() > 60;
+            self.last_mouse = (Some(p), Some(self.cam));
+            if r.clicked() { if let Some(f) = self.hover.take() {
+                if self.sel.len() >= 2 { self.sel.clear(); }
+                self.sel.push(f);
+            } }
+            self.remark();
+        }
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let k = |key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.alt && !i.modifiers.command);
+        if self.menu != Menu::None && k(Key::Escape) { self.menu = Menu::None; return; }
+        if self.doc.is_some() {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) { self.toggle(Menu::Save); }
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) { self.shot = Some((Shot::Copy, false)); }
+        }
+        if self.full && k(Key::Escape) { self.toggle_full(ctx); return; }
+        if k(Key::O) { self.dialog(); }
+        // Повзунок розрізу сам реагує на стрілки, тому тоді файли не гортаємо.
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !typing && (k(Key::ArrowRight) || k(Key::ArrowDown)) || k(Key::PageDown) { self.step(ctx, 1); }
+        if !typing && (k(Key::ArrowLeft) || k(Key::ArrowUp)) || k(Key::PageUp) { self.step(ctx, -1); }
+        if k(Key::F5) { self.reload(ctx, false); }
+        if k(Key::F11) { self.toggle_full(ctx); }
+        if self.doc.is_none() { return; }
+        if k(Key::F) { let t = self.fitted(self.cam.yaw, self.cam.pitch); self.go(ctx, t); }
+        if k(Key::H) { let t = self.fitted(camera::HOME.0, camera::HOME.1); self.go(ctx, t); }
+        if k(Key::E) { self.mode = match self.mode { Mode::Edges => Mode::Faces, Mode::Faces => Mode::Wire, Mode::Wire => Mode::Xray, Mode::Xray => Mode::Edges }; }
+        if k(Key::C) && self.painted() { self.gray ^= true; }
+        if k(Key::X) { self.toggle_section(); }
+        if k(Key::M) { self.measuring = !self.measuring; self.clear_marks(); }
+        if k(Key::Escape) {
+            if !self.sel.is_empty() { self.clear_marks() } else if self.measuring { self.measuring = false; self.clear_marks() } else { self.section = None }
+        }
+    }
+    /// Чи має модель власні кольори або текстури.
+    fn painted(&self) -> bool { self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| i.part.color.is_some() || !i.part.vcol.is_empty() || i.part.tex.is_some())) }
+    fn toggle_full(&mut self, ctx: &egui::Context) {
+        self.full ^= true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full));
+    }
+    fn toggle_section(&mut self) { self.section = if self.section.is_some() { None } else { Some(Section { axis: 1, t: 0.5, flip: true }) }; }
+    fn dialog(&self) { pick_file(&self.tx, self.current.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)); }
+
+    fn scene(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        self.aspect = rect.width() / rect.height().max(1.0);
+        if self.fit_next {
+            self.fit_next = false;
+            self.cam = self.fitted(self.cam.yaw, self.cam.pitch);
+        }
+        if let Some((a, b, t0)) = self.anim {
+            let t = ((ctx.input(|i| i.time) - t0) / 0.2).clamp(0.0, 1.0) as f32;
+            let e = 1.0 - (1.0 - t).powi(3);
+            let mut dy = (b.yaw - a.yaw).rem_euclid(std::f32::consts::TAU);
+            if dy > std::f32::consts::PI { dy -= std::f32::consts::TAU; }
+            self.cam = Camera { yaw: a.yaw + dy * e, pitch: a.pitch + (b.pitch - a.pitch) * e, dist: a.dist + (b.dist - a.dist) * e, target: a.target.lerp(b.target, e), ortho: b.ortho };
+            if t >= 1.0 { self.anim = None } else { ctx.request_repaint() }
+        }
+        let r = ui.allocate_rect(rect, Sense::click_and_drag());
+        let rad = self.radius();
+        let h = rect.height();
+        if self.doc.is_some() {
+            let d = r.drag_delta();
+            let shift = ctx.input(|i| i.modifiers.shift);
+            if d != Vec2::ZERO {
+                self.anim = None;
+                if r.dragged_by(PointerButton::Middle) || shift { self.cam.pan(d.x, d.y, h) } else { self.cam.orbit(d.x, d.y) }
+            }
+            let mid = self.doc.as_ref().map_or(Vec3::ZERO, |d| (d.lo + d.hi) * 0.5);
+            if let Some(p) = r.hover_pos() {
+                let (wheel, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                let f = (-wheel * 0.0035).exp() / if wheel == 0.0 { pinch } else { 1.0 };
+                let (x, y) = (p.x - rect.center().x, rect.center().y - p.y);
+                if f != 1.0 { self.anim = None; self.cam.zoom(f, x, y, h, rad); }
+                if d != Vec2::ZERO || f != 1.0 { self.cam.keep_near(mid, rad); }
+                if !self.measuring && r.double_clicked() {
+                    // Подвійне клацання ставить центр обертання в цю точку.
+                    if let Some((_, _, q)) = self.pick(x, y, h) { let t = Camera { target: q, ..self.cam }; self.go(&ctx, t); }
+                }
+                if r.double_clicked_by(PointerButton::Middle) { let t = self.fitted(self.cam.yaw, self.cam.pitch); self.go(&ctx, t); }
+            }
+        }
+        if self.doc.is_some() && self.measuring { self.measure_input(&ctx, &r, rect); }
+        let p = self.pal();
+        let (lo, hi) = self.doc.as_ref().map_or((Vec3::ZERO, Vec3::ZERO), |d| (d.lo, d.hi));
+        let mid = (lo + hi) * 0.5;
+        let floor = lo.z - rad * 0.002;
+        let unit = 10f32.powf((self.cam.mm_per_px(h) * 24.0).log10().ceil());
+        let any = self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| i.visible));
+        // Знизу тінь лягала б поверх моделі й затемнювала її.
+        let below = if self.cam.ortho { self.cam.back().z < 0.0 } else { self.cam.eye().z < floor };
+        let frame = Frame {
+            clear: false, model: self.model(), view: self.cam.view(), proj: self.cam.proj(self.aspect, rad), ortho: self.cam.ortho, mode: self.mode, gray: self.gray, cut: self.cut(),
+            bg: rgb(p.bg), edge: if self.light() { [0.12, 0.12, 0.12] } else { [0.03, 0.03, 0.03] }, minor: rgb(p.grid), major: rgb(p.major), cap: if self.light() { [0.60, 0.60, 0.59] } else { [0.46, 0.46, 0.455] },
+            grid: self.grid.then_some((glam::vec4(self.cam.target.x, self.cam.target.y, floor, self.cam.floor_size(rad)), unit)),
+            shadow: (self.grid && any && !below && self.section.is_none() && self.mode != Mode::Wire).then(|| {
+                let s = hi - lo;
+                (glam::vec4(mid.x, mid.y, floor, s.x.max(s.y) * 0.62 + rad * 0.12), s.z)
+            }),
+            // Поки аналіз триває, вважаємо тіло замкненим; дрібні щілини заливці не заважають.
+            solid: self.doc.as_ref().map_or(vec![], |d| d.items.iter().map(|i| i.stats.is_none_or(|s| s.open_edges * 50 <= i.tris)).collect()),
+            ball: mid.extend(rad),
+            marks: self.marks.clone(),
+            visible: self.doc.as_ref().map_or(vec![], |d| d.items.iter().map(|i| i.visible).collect()),
+        };
+        let px = ctx.pixels_per_point();
+        self.frame = Some((frame.clone(), (((rect.width() * px) as i32).max(1), ((rect.height() * px) as i32).max(1))));
+        let (ren, again) = (self.ren.clone(), ctx.clone());
+        ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let v = info.viewport_in_pixels();
+            let rough = ren.lock().unwrap().show(painter.gl(), &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
+            if rough { again.request_repaint_after(std::time::Duration::from_millis(160)); }
+        })) });
+        self.overlay(ui, rect);
+    }
+
+    fn overlay(&self, ui: &egui::Ui, rect: Rect) {
+        if !self.measuring { return; }
+        let p = self.pal();
+        let world = self.model();
+        let m = (self.cam.proj(self.aspect, self.radius()) * self.cam.view() * world).as_dmat4();
+        let at = |q: glam::DVec3| { let v = m * q.extend(1.0); let v = v / v.w.max(1e-9); rect.center() + vec2(v.x as f32 * rect.width() * 0.5, -v.y as f32 * rect.height() * 0.5) };
+        let pa = ui.painter();
+        let mark = |f: &Feature, s: Stroke| {
+            // Довгі криві проріджуємо: на екрані різниці немає.
+            let step = (f.lines.len() / 2 / 4000 + 1) * 2;
+            for i in (0..f.lines.len()).step_by(step) { pa.line_segment([at(f.lines[i]), at(f.lines[(i + step - 1).min(f.lines.len() - 1)])], s); }
+            match f.kind {
+                Kind::Point(q) => { pa.circle(at(q), 5.0, YELLOW, Stroke::new(1.5_f32, ON_YELLOW)); }
+                Kind::Circle { c, .. } => { pa.circle_filled(at(c), 3.0, YELLOW); }
+                Kind::Cylinder { a, b, .. } => { pa.extend(egui::Shape::dashed_line(&[at(a), at(b)], Stroke::new(1.5_f32, s.color), 7.0, 4.0)); }
+                _ => {}
+            }
+        };
+        if let Some(h) = &self.hover { mark(&h.f, Stroke::new(2.5_f32, YELLOW.gamma_multiply(0.75))); }
+        for s in &self.sel { mark(&s.f, Stroke::new(3.5_f32, YELLOW)); }
+        let fmt = |v: f64, u: Unit| match u { Unit::Mm => tf("{} мм", &[&num(v as f32)]), Unit::Mm2 => if v >= 1000.0 { tf("{} см²", &[&num(v as f32 / 100.0)]) } else { tf("{} мм²", &[&num(v as f32)]) }, Unit::Deg => format!("{}°", num(v as f32)) };
+        let bubble = |anchor: Pos2, title: String, head: String, rest: Vec<String>, strong: bool| {
+            let bold = FontFamily::Name("b".into());
+            let mut g = vec![pa.layout_no_wrap(title, FontId::proportional(11.5), p.dim)];
+            if !head.is_empty() { g.push(pa.layout_no_wrap(head, FontId::new(if strong { 18.0 } else { 14.0 }, bold), p.text)); }
+            g.extend(rest.into_iter().map(|t| pa.layout_no_wrap(t, FontId::proportional(12.0), p.dim)));
+            let size = vec2(g.iter().map(|g| g.size().x).fold(0.0, f32::max) + 20.0, g.iter().map(|g| g.size().y).sum::<f32>() + 12.0);
+            let mut b = Rect::from_min_size(anchor + vec2(16.0, 14.0), size);
+            let room = rect.shrink(8.0);
+            b = b.translate(vec2((room.right() - b.right()).min(0.0) + (room.left() - b.left()).max(0.0), (room.bottom() - 70.0 - b.bottom()).min(0.0) + (room.top() - b.top()).max(0.0)));
+            pa.rect(b, 6.0, p.panel, Stroke::new(1.0_f32, if strong { YELLOW } else { p.border }), StrokeKind::Inside);
+            let mut y = b.top() + 6.0;
+            for g in g { let h = g.size().y; pa.galley(pos2(b.left() + 10.0, y), g, p.text); y += h; }
+        };
+        let info = |f: &Feature| f.info.iter().map(|(n, v, u)| format!("{} {}", tr(n), fmt(*v, *u))).collect::<Vec<_>>();
+        let single = |pk: &Pick, strong: bool| {
+            let mut i = info(&pk.f);
+            let head = if i.is_empty() { String::new() } else { i.remove(0) };
+            if strong { if let Some(it) = self.doc.as_ref().and_then(|d| d.items.get(pk.part)) {
+                let s = (world.transform_point3(it.bounds.1) - world.transform_point3(it.bounds.0)).abs();
+                i.push(tf("Усе тіло {} × {} × {} мм", &[&num(s.x), &num(s.y), &num(s.z)]));
+            } }
+            bubble(at(pk.f.at), tr(pk.f.name).into(), head, i, strong);
+        };
+        if let [a, b] = &self.sel[..] {
+            let r = between(&a.f, &b.f);
+            let mut rest: Vec<String> = r.extra.iter().map(|(n, v, u)| format!("{} {}", tr(n), fmt(*v, *u))).collect();
+            let mut anchor = at((a.f.at + b.f.at) * 0.5);
+            if let Some((u, v)) = r.line {
+                let (x, y) = (at(u), at(v));
+                pa.line_segment([x, y], Stroke::new(4.5_f32, ON_YELLOW));
+                pa.line_segment([x, y], Stroke::new(2.0_f32, YELLOW));
+                for q in [x, y] { pa.circle(q, 4.0, YELLOW, Stroke::new(1.5_f32, ON_YELLOW)); }
+                anchor = x.lerp(y, 0.5);
+                if r.unit == Unit::Mm {
+                    let d = world.transform_vector3((v - u).as_vec3()).abs();
+                    if [d.x, d.y, d.z].iter().filter(|c| **c > r.value as f32 * 1e-3).count() > 1 { rest.push(format!("X {}  Y {}  Z {}", num(d.x), num(d.y), num(d.z))); }
+                }
+            }
+            bubble(anchor, tr(r.what).into(), fmt(r.value, r.unit), rest, true);
+        } else if let [a] = &self.sel[..] { single(a, true); }
+        if self.sel.len() != 1 { if let Some(h) = &self.hover { if !h.f.info.is_empty() { single(h, false); } } }
+    }
+
+    fn card(&self) -> egui::Frame {
+        let p = self.pal();
+        egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(5))
+    }
+    fn btn(&self, ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> bool {
+        let p = self.pal();
+        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+        if on || resp.hovered() { ui.painter().rect_filled(r, 5.0, if on { YELLOW } else { p.hover }); }
+        let (ink, acc) = if on { (ON_YELLOW, ON_YELLOW) } else { (p.icon, p.accent) };
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), icon, ink, acc);
+        resp.on_hover_text(tip).clicked()
+    }
+
+    /// Кнопки однієї категорії з підписом під ними.
+    fn group(&mut self, ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let r = ui.horizontal(|ui| add(self, ui)).response.rect;
+            let (c, _) = ui.allocate_exact_size(vec2(r.width(), 13.0), Sense::hover());
+            ui.painter().text(c.center(), Align2::CENTER_CENTER, name, FontId::proportional(10.5), self.pal().dim);
+        });
+    }
+
+    /// Перемикач між моделями теки: вгорі по центру.
+    fn switcher(&mut self, ctx: &egui::Context) {
+        if self.files.len() < 2 { return; }
+        let p = self.pal();
+        egui::Area::new("switch".into()).anchor(Align2::CENTER_TOP, vec2(0.0, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if self.btn(ui, Icon::Prev, false, tr("Попередня модель у теці (←)")) { self.step(ctx, -1); }
+            let at = self.files.iter().position(|f| Some(f) == self.current.as_ref()).map_or(0, |i| i + 1);
+            let name = self.current.as_deref().map(fname).unwrap_or_default();
+            // Ширина стала, щоб стрілки не стрибали з-під курсора.
+            let (r, resp) = ui.allocate_exact_size(vec2(212.0, 30.0), Sense::hover());
+            let count = ui.painter().layout_no_wrap(format!("{at} / {}", self.files.len()), FontId::proportional(12.0), p.dim);
+            let g = egui::WidgetText::from(RichText::new(&name).family(FontFamily::Name("b".into())).color(p.text))
+                .into_galley(ui, Some(egui::TextWrapMode::Truncate), 200.0 - count.size().x, egui::TextStyle::Body);
+            let x = r.center().x - (g.size().x + 10.0 + count.size().x) * 0.5;
+            let w = g.size().x;
+            ui.painter().galley(pos2(x, r.center().y - g.size().y * 0.5), g, p.text);
+            ui.painter().galley(pos2(x + w + 10.0, r.center().y - count.size().y * 0.5), count, p.dim);
+            resp.on_hover_text(name);
+            if self.btn(ui, Icon::Next, false, tr("Наступна модель у теці (→)")) { self.step(ctx, 1); }
+        })));
+    }
+
+    fn browser(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        let card = self.card().inner_margin(Margin::symmetric(10, 8));
+        let (gray, light) = (self.gray, self.light());
+        let Some(d) = &mut self.doc else { return };
+        let (mut toggled, mut only, mut open) = (None, None, self.panel);
+        let avail = ctx.content_rect().height();
+        egui::Area::new("browser".into()).anchor(Align2::LEFT_TOP, vec2(10.0, 60.0)).show(ctx, |ui| card.show(ui, |ui| {
+            ui.set_width(INFO);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            // Згорнута панель рівно такої висоти, як кнопки поруч.
+            let (r, resp) = ui.allocate_exact_size(vec2(INFO, 24.0), Sense::click());
+            let name = egui::WidgetText::from(RichText::new(fname(&d.path)).family(FontFamily::Name("b".into())).size(13.0).color(p.text))
+                .into_galley(ui, Some(egui::TextWrapMode::Truncate), INFO - 22.0, egui::TextStyle::Body);
+            ui.painter().galley(pos2(r.left(), r.center().y - name.size().y * 0.5), name, p.text);
+            let (cx, cy, s) = (r.right() - 8.0, r.center().y, if open { -1.0 } else { 1.0 });
+            ui.painter().line(vec![pos2(cx - 4.0, cy - 2.0 * s), pos2(cx, cy + 2.0 * s), pos2(cx + 4.0, cy - 2.0 * s)], Stroke::new(1.5_f32, p.dim));
+            if resp.on_hover_text(d.path.to_string_lossy()).clicked() { open = !open; }
+            if !open { return; }
+            ui.separator();
+            if d.items.len() > 1 {
+                egui::ScrollArea::vertical().max_height((avail - 450.0).max(80.0)).auto_shrink([false, true]).show_rows(ui, 24.0, d.items.len(), |ui, rows| {
+                    for i in rows {
+                        let it = &d.items[i];
+                        let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                        if row.hovered() { ui.painter().rect_filled(r, 4.0, p.hover); }
+                        let ink = if it.visible { p.icon } else { p.dim.gamma_multiply(0.7) };
+                        let col = it.part.color.filter(|_| !gray).map_or(p.icon, |c| { let c = load::shown(c); Color32::from_rgb(c[0], c[1], c[2]) });
+                        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), vec2(16.0, 16.0)), if it.visible { Icon::Shown } else { Icon::Hidden }, ink, col);
+                        if it.visible && !light && !gray && it.part.color.is_some_and(load::is_dark) {
+                            let r = Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), vec2(11.5, 11.5));
+                            ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, p.dim.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+                        }
+                        let g = egui::WidgetText::from(RichText::new(msg(&it.part.name)).color(if it.visible { p.text } else { p.dim }))
+                            .into_galley(ui, Some(egui::TextWrapMode::Truncate), r.width() - 32.0, egui::TextStyle::Body);
+                        ui.painter().galley(pos2(r.left() + 27.0, r.center().y - g.size().y * 0.5), g, p.text);
+                        let row = row.on_hover_text(tr("Клацніть, щоб сховати або показати.\nПодвійне клацання - лише це тіло."));
+                        if row.double_clicked() { only = Some(i) } else if row.clicked() { toggled = Some(i) }
+                    }
+                });
+                ui.separator();
+            }
+            let mut row = |k: &'static str, v: String, col: Color32| { ui.horizontal(|ui| {
+                ui.label(RichText::new(tr(k)).size(12.5).color(p.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(v).size(12.5).color(col)));
+            }); };
+            let s = d.hi - d.lo;
+            let vis = || d.items.iter().filter(|i| i.visible);
+            row("Ширина X", tf("{} мм", &[&num(s.x)]), p.text);
+            row("Глибина Y", tf("{} мм", &[&num(s.y)]), p.text);
+            row("Висота Z", tf("{} мм", &[&num(s.z)]), p.text);
+            if vis().all(|i| i.stats.is_some()) {
+                let open: usize = vis().map(|i| i.stats.unwrap().open_edges).sum();
+                if open == 0 && vis().all(|i| i.edges) {
+                    row("Об'єм", tf("{} см³", &[&num(vis().map(|i| i.stats.unwrap().volume).sum::<f64>() as f32 / 1000.0)]), p.text);
+                }
+                row("Площа", tf("{} см²", &[&num(vis().map(|i| i.stats.unwrap().area).sum::<f64>() as f32 / 100.0)]), p.text);
+                if open > 0 { row("Відкриті ребра", group(open), p.warn); }
+            }
+            if d.skipped > 0 { row("Пропущено граней", group(d.skipped), p.warn); }
+            row("Трикутники", group(vis().map(|i| i.tris).sum()), p.text);
+            row("Відкрито за", if d.ms < 1000 { tf("{} мс", &[&d.ms]) } else { tf("{} с", &[&point(format!("{:.1}", d.ms as f32 / 1000.0))]) }, p.dim);
+        }));
+        self.panel = open;
+        if let Some(i) = only {
+            // Решта вже схована - повертаємо все.
+            let was = d.items.iter().enumerate().all(|(k, it)| k == i || !it.visible);
+            d.items.iter_mut().enumerate().for_each(|(k, it)| it.visible = was || k == i);
+        } else if let Some(i) = toggled { d.items[i].visible ^= true; }
+        if only.is_some() || toggled.is_some() { self.rebound(); }
+    }
+
+    fn bottom(&mut self, ctx: &egui::Context) {
+        if self.doc.is_none() { return; }
+        let p = self.pal();
+        if self.section.is_some() {
+            egui::Area::new("section".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+                let mut s = self.section.unwrap();
+                ui.add_space(4.0);
+                for (i, n) in ["X", "Y", "Z"].iter().enumerate() {
+                    let b = egui::Button::new(RichText::new(*n).color(if s.axis == i { ON_YELLOW } else { p.text })).fill(if s.axis == i { YELLOW } else { Color32::TRANSPARENT }).min_size(vec2(26.0, 24.0));
+                    if ui.add(b).clicked() { s.axis = i; }
+                }
+                ui.spacing_mut().slider_width = 220.0;
+                ui.add(egui::Slider::new(&mut s.t, 0.0..=1.0).show_value(false));
+                let d = self.doc.as_ref().unwrap();
+                let at = (d.hi[s.axis] - d.lo[s.axis]) * s.t;
+                ui.add_sized(vec2(72.0, 24.0), egui::Label::new(tf("{} мм", &[&num(at)])));
+                if ui.add(egui::Button::new(RichText::new(tr("Інший бік")).color(p.text)).fill(p.hover)).clicked() { s.flip ^= true; }
+                self.section = Some(s);
+            })));
+        } else if self.measuring && self.sel.len() < 2 && !self.full {
+            egui::Area::new("hint".into()).interactable(false).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.label(tr(if self.doc.as_ref().is_some_and(|d| d.items.iter().enumerate().any(|(i, _)| self.topo_asked.contains(&i) && !self.topo.contains_key(&i))) { "Готую лінійку…" }
+                    else if self.sel.is_empty() { "Клацніть грань, ребро, отвір або кут. З Shift - довільна точка" } else { "Тепер другий елемент. Esc - почати спочатку" }));
+            }));
+        }
+        egui::Area::new("bottom".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // Чотири, п'ять, чотири: панель симетрична відносно центра.
+            self.group(ui, tr("Інструменти"), |s, ui| {
+                if s.btn(ui, Icon::Fit, false, tr("Показати все (F)")) { let t = s.fitted(s.cam.yaw, s.cam.pitch); s.go(ctx, t); }
+                if s.btn(ui, Icon::Full, s.full, tr("На весь екран (F11)")) { s.toggle_full(ctx); }
+                if s.btn(ui, Icon::Section, s.section.is_some(), tr("Розріз (X)")) { s.toggle_section(); }
+                if s.btn(ui, Icon::Measure, s.measuring, tr("Лінійка: грані, ребра, отвори (M)")) { s.measuring = !s.measuring; s.clear_marks(); }
+            });
+            ui.separator();
+            self.group(ui, tr("Сцена"), |s, ui| {
+                if s.btn(ui, if s.cam.ortho { Icon::Ortho } else { Icon::Persp }, false, if s.cam.ortho { tr("Паралельна проєкція. Увімкнути перспективу") } else { tr("Перспектива. Увімкнути паралельну проєкцію") }) { s.cam.ortho ^= true; s.anim = None; }
+                if s.btn(ui, Icon::Up, s.y_up, tr("Поставити модель: вісь Y вгору")) {
+                    s.y_up ^= true;
+                    s.rebound();
+                    s.cam = s.fitted(s.cam.yaw, s.cam.pitch);
+                }
+                if s.btn(ui, Icon::Grid, s.grid, tr("Сітка й тінь")) { s.grid ^= true; }
+                if s.painted() {
+                    let (i, t) = if s.gray { (Icon::Gray, tr("Усе сірим. Показати кольори моделі (C)")) } else { (Icon::Color, tr("Кольори моделі. Показати все сірим (C)")) };
+                    if s.btn(ui, i, false, t) { s.gray ^= true; }
+                } else { s.btn(ui, Icon::Gray, false, tr("У цій моделі немає кольорів і текстур")); }
+                let now = s.theme.index();
+                let (next, _, _) = Theme::ALL[(now + 1) % Theme::ALL.len()];
+                if s.btn(ui, Theme::ALL[now].2, false, &tf("Тема: {}. Клацніть, щоб увімкнути: {}", &[&tr(Theme::SMALL[now]), &tr(Theme::SMALL[(now + 1) % Theme::ALL.len()])])) {
+                    s.theme = next;
+                    next.save();
+                    s.style(ctx);
+                }
+            });
+            ui.separator();
+            self.group(ui, tr("Вигляд"), |s, ui| {
+                for (m, i, t) in [(Mode::Edges, Icon::Edges, "Грані й ребра"), (Mode::Faces, Icon::Faces, "Лише грані"), (Mode::Wire, Icon::Wire, "Сітка трикутників"), (Mode::Xray, Icon::Xray, "Напівпрозоро")] {
+                    if s.btn(ui, i, s.mode == m, &tf("{} (E - наступний вигляд)", &[&tr(t)])) { s.mode = m; }
+                }
+            });
+        })));
+    }
+
+    /// Куб видів: грань, ребро або кут повертають камеру, перетягування обертає модель.
+    fn compass(&mut self, ctx: &egui::Context) {
+        if self.doc.is_none() { return; }
+        let p = self.pal();
+        let mut act: Option<Option<Vec3>> = None;
+        // Під кнопкою скріншота. Біля куба є власний запас місця для осей, тож відступ менший.
+        egui::Area::new("cube".into()).anchor(Align2::RIGHT_TOP, vec2(-4.0, 52.0)).show(ctx, |ui| {
+            let (area, resp) = ui.allocate_exact_size(vec2(132.0, 166.0), Sense::click_and_drag());
+            let pa = ui.painter();
+            let c = pos2(area.center().x, area.top() + 66.0);
+            let (rt, up, bk) = (self.cam.right(), self.cam.up(), self.cam.back());
+            const H: f32 = 30.0;
+            let pr = |v: Vec3| c + vec2(v.dot(rt), -v.dot(up)) * H;
+            // Осі вздовж нижніх ребер, трохи осторонь від куба.
+            let o = Vec3::new(-1.2, -1.2, -1.2);
+            let mut used: Vec<Pos2> = vec![];
+            for (i, n, col) in [(0, "X", c3(240, 98, 84)), (2, "Z", c3(104, 168, 240)), (1, "Y", c3(134, 200, 92))] {
+                let mut d = Vec3::ZERO;
+                d[i] = 1.0;
+                if d.dot(bk).abs() > 0.97 { continue; }
+                let tag = pr(o + d * 2.75);
+                // Вісь, що збіглася б з іншою, не малюється.
+                if used.iter().any(|u| u.distance(tag) < 12.0) { continue; }
+                used.push(tag);
+                pa.line_segment([pr(o), pr(o + d * 2.35)], Stroke::new(1.6_f32, col));
+                pa.text(tag, Align2::CENTER_CENTER, n, FontId::new(11.0, FontFamily::Name("b".into())), col);
+            }
+            let faces = [
+                (Vec3::Z, Vec3::X, Vec3::Y, "ЗВЕРХУ"), (-Vec3::Z, Vec3::X, -Vec3::Y, "ЗНИЗУ"),
+                (-Vec3::Y, Vec3::X, Vec3::Z, "СПЕРЕДУ"), (Vec3::Y, -Vec3::X, Vec3::Z, "ЗЗАДУ"),
+                (Vec3::X, Vec3::Y, Vec3::Z, "СПРАВА"), (-Vec3::X, -Vec3::Y, Vec3::Z, "ЗЛІВА"),
+            ];
+            let font_px = ctx.fonts(|f| f.font_image_size());
+            for (n, u, v, name) in faces {
+                let facing = n.dot(bk);
+                if facing < 0.02 { continue; }
+                let at = |a: f32, b: f32| pr(n + u * a + v * b);
+                // Верх світліший за боки, як освітлена деталь.
+                let lit = if n.z > 0.0 { 1.0 } else if n.y != 0.0 { 0.55 } else { 0.2 };
+                let lit = if self.light() { 1.0 - lit } else { lit };
+                let fill = egui::lerp(egui::Rgba::from(p.panel)..=egui::Rgba::from(p.border), lit);
+                let quad = |a0: f32, a1: f32, b0: f32, b1: f32| vec![at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)];
+                pa.add(egui::Shape::convex_polygon(quad(-1.0, 1.0, -1.0, 1.0), Color32::from(fill), Stroke::new(1.2_f32, p.dim)));
+                // Позиція курсора в координатах грані.
+                let mut lit_face = false;
+                if let Some(m) = resp.hover_pos().filter(|_| !resp.dragged()) {
+                    let (e, f, q) = (at(1.0, 0.0) - at(0.0, 0.0), at(0.0, 1.0) - at(0.0, 0.0), m - at(0.0, 0.0));
+                    let det = e.x * f.y - e.y * f.x;
+                    let (a, b) = ((q.x * f.y - q.y * f.x) / det, (e.x * q.y - e.y * q.x) / det);
+                    if a.abs() <= 1.0 && b.abs() <= 1.0 {
+                        let z = |t: f32| if t.abs() > 0.62 { t.signum() } else { 0.0 };
+                        let (za, zb) = (z(a), z(b));
+                        let span = |t: f32| if t == 0.0 { (-0.62, 0.62) } else if t > 0.0 { (0.62, 1.0) } else { (-1.0, -0.62) };
+                        let (x, y) = if za == 0.0 && zb == 0.0 { ((-1.0, 1.0), (-1.0, 1.0)) } else { (span(za), span(zb)) };
+                        pa.add(egui::Shape::convex_polygon(quad(x.0, x.1, y.0, y.1), YELLOW, Stroke::NONE));
+                        lit_face = za == 0.0 && zb == 0.0;
+                        if resp.clicked() { act = Some(Some(n + u * za + v * zb)); }
+                    }
+                }
+                // Підпис лежить на грані: вершини літер проходять ту саму проєкцію.
+                if facing > 0.25 {
+                    let g = pa.layout_no_wrap(tr(name).into(), FontId::new(22.0, FontFamily::Name("b".into())), Color32::WHITE);
+                    let (size, k) = (g.size(), 1.62 / g.size().x.max(96.0));
+                    let ink = if lit_face { ON_YELLOW } else { p.text };
+                    let mut mesh = egui::Mesh::default();
+                    for row in &g.rows {
+                        let base = mesh.vertices.len() as u32;
+                        mesh.indices.extend(row.visuals.mesh.indices.iter().map(|i| i + base));
+                        mesh.vertices.extend(row.visuals.mesh.vertices.iter().map(|w| {
+                            let q = w.pos + row.pos.to_vec2();
+                            egui::epaint::Vertex { pos: at((q.x - size.x * 0.5) * k, (size.y * 0.5 - q.y) * k), uv: pos2(w.uv.x / font_px[0] as f32, w.uv.y / font_px[1] as f32), color: ink }
+                        }));
+                    }
+                    pa.add(egui::Shape::mesh(mesh));
+                }
+            }
+            if resp.dragged() { let d = resp.drag_delta(); self.anim = None; self.cam.orbit(d.x * 1.6, d.y * 1.6); }
+            // Скидання вигляду - підпис під кубом.
+            let hr = Rect::from_center_size(pos2(c.x, area.bottom() - 12.0), vec2(72.0, 22.0));
+            let hb = ui.interact(hr, ui.id().with("reset"), Sense::click());
+            let on = hb.hovered();
+            ui.painter().rect_filled(hr, 11.0, if on { YELLOW } else { p.panel });
+            ui.painter().text(hr.center(), Align2::CENTER_CENTER, tr("Скинути"), FontId::proportional(12.0), if on { ON_YELLOW } else { p.dim });
+            if hb.on_hover_text(tr("Початковий вигляд (H)")).clicked() { act = Some(None); }
+        });
+        match act {
+            Some(Some(a)) => self.look(ctx, a),
+            Some(None) => { let t = self.fitted(camera::HOME.0, camera::HOME.1); self.go(ctx, t); }
+            None => {}
+        }
+    }
+
+    fn open_in(&mut self, i: usize) {
+        self.menu = Menu::None;
+        let (Some(s), Some(d)) = (self.apps.get(i), &self.doc) else { return };
+        self.last_app = s.exe.clone();
+        save_setting("slicer", &s.exe.to_string_lossy());
+        self.toast = Some(match s.open(&d.path) { Ok(()) => (tf("Відкриваю в {}", &[&s.name]), false, Instant::now()), Err(e) => (e, true, Instant::now()) });
+    }
+    /// Значок праворуч від перемикача: список програм, у яких можна відкрити модель.
+    fn apps_bar(&mut self, ctx: &egui::Context) {
+        let Some(ext) = self.doc.as_ref().map(|d| load::ext(&d.path)) else { return };
+        let p = self.pal();
+        let bar = egui::Area::new("apps".into()).anchor(Align2::CENTER_TOP, vec2(self.wings().1, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if self.btn(ui, Icon::Slice, self.menu == Menu::Apps, tr("Відкрити у слайсері або іншій програмі")) { self.toggle(Menu::Apps); }
+            if let Some(i) = self.favorite() { if self.fav_btn(ui, i, &ext) { self.open_in(i); } }
+        }))).response.rect;
+        let fit: Vec<usize> = (0..self.apps.len()).filter(|i| self.apps[*i].reads(&ext)).collect();
+        let (shown, hidden): (Vec<usize>, Vec<usize>) = fit.into_iter().partition(|i| !self.hidden.contains(&self.apps[*i].exe));
+        if ctx.input(|i| i.key_pressed(Key::P)) {
+            match shown.iter().find(|i| self.apps[**i].exe == self.fav).or(shown.iter().find(|i| self.apps[**i].exe == self.last_app)) { Some(i) => self.open_in(*i), None => self.toggle(Menu::Apps) }
+            return;
+        }
+        if self.menu != Menu::Apps { return; }
+        const W: f32 = 264.0;
+        enum Act { Open(usize), Toggle(usize), Star(usize), Add, Scan, More }
+        let mut act = None;
+        let area = egui::Area::new("apps_menu".into()).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(pos2(bar.center().x, bar.bottom() + 8.0)).show(ctx, |ui| self.card().inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let label = |ui: &egui::Ui, r: Rect, text: &str, col: Color32, w: f32| {
+                let g = egui::WidgetText::from(RichText::new(text).color(col)).into_galley(ui, Some(egui::TextWrapMode::Truncate), w, egui::TextStyle::Body);
+                ui.painter().galley(pos2(r.left() + 42.0, r.center().y - g.size().y * 0.5), g, col);
+            };
+            let app = |ui: &mut egui::Ui, i: usize, off: bool, act: &mut Option<Act>| {
+                let a = &self.apps[i];
+                let (r, resp) = ui.allocate_exact_size(vec2(W, 36.0), Sense::click());
+                let eye = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(28.0, 28.0));
+                let er = ui.interact(eye, ui.id().with((i, "eye")), Sense::click());
+                let star = eye.translate(vec2(-30.0, 0.0));
+                let sr = ui.interact(star, ui.id().with((i, "star")), Sense::click());
+                let fav = a.exe == self.fav;
+                let hot = resp.hovered() || er.hovered() || sr.hovered();
+                if hot { ui.painter().rect_filled(r, 6.0, p.hover); }
+                let tile = Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), vec2(24.0, 24.0));
+                match self.app_icons.get(&a.exe) {
+                    Some(t) => { ui.painter().image(t.id(), tile, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(if off { 0.45 } else { 1.0 })); }
+                    None => {
+                        ui.painter().rect_filled(tile, 6.0, if off { p.hover } else { p.border });
+                        ui.painter().text(tile.center(), Align2::CENTER_CENTER, a.name.chars().next().unwrap_or('?').to_uppercase().to_string(), FontId::new(13.0, FontFamily::Name("b".into())), if off { p.dim } else { p.accent });
+                    }
+                }
+                label(ui, r, &a.name, if off { p.dim } else { p.text }, W - 42.0 - 68.0);
+                if hot || off {
+                    if er.hovered() { ui.painter().rect_filled(eye, 5.0, p.border); }
+                    icons::paint(ui.painter(), Rect::from_center_size(eye.center(), vec2(17.0, 17.0)), if off { Icon::Eye } else { Icon::EyeOff }, p.dim, p.accent);
+                } else if a.exe == self.last_app && self.favorite().is_none() { ui.painter().circle_filled(eye.center(), 3.5, YELLOW); }
+                if !off && (hot || fav) {
+                    if sr.hovered() { ui.painter().rect_filled(star, 5.0, p.border); }
+                    // Без наведення зірка стоїть скраю, де зазвичай око.
+                    let at = if hot { star } else { eye };
+                    icons::paint(ui.painter(), Rect::from_center_size(at.center(), vec2(17.0, 17.0)), if fav { Icon::Star } else { Icon::StarOff }, p.dim, p.accent);
+                }
+                if !off && sr.on_hover_text(tr(if fav { "Прибрати кнопку програми" } else { "Винести на верхню панель" })).clicked() { *act = Some(Act::Star(i)); return; }
+                if er.on_hover_text(if off { tr("Повернути у список") } else { tr("Приховати зі списку") }).clicked() { *act = Some(Act::Toggle(i)) } else if resp.clicked() { *act = Some(Act::Open(i)) }
+            };
+            let tool = |ui: &mut egui::Ui, icon: Icon, text: &str| {
+                let (r, resp) = ui.allocate_exact_size(vec2(W, 32.0), Sense::click());
+                if resp.hovered() { ui.painter().rect_filled(r, 6.0, p.hover); }
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), vec2(17.0, 17.0)), icon, p.icon, p.accent);
+                label(ui, r, text, p.text, W - 50.0);
+                resp.clicked()
+            };
+            if shown.is_empty() {
+                let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, if self.scanning { tr("Шукаю…") } else { tr("Немає програм для цього формату") }, FontId::proportional(13.0), p.dim);
+            }
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).max(110.0)).show(ui, |ui| for &i in &shown { app(ui, i, false, &mut act); });
+            ui.add_sized(vec2(W, 9.0), egui::Separator::default().horizontal());
+            if tool(ui, Icon::Plus, tr("Додати програму…")) { act = Some(Act::Add); }
+            if tool(ui, Icon::Rescan, if self.scanning { tr("Шукаю…") } else { tr("Пошукати слайсери ще раз") }) { act = Some(Act::Scan); }
+            if !hidden.is_empty() {
+                if tool(ui, if self.show_hidden { Icon::EyeOff } else { Icon::Eye }, &tf("Приховані: {}", &[&hidden.len()])) { act = Some(Act::More); }
+                if self.show_hidden { for &i in &hidden { app(ui, i, true, &mut act); } }
+            }
+        })).response.rect;
+        match act {
+            Some(Act::Open(i)) => self.open_in(i),
+            Some(Act::Star(i)) => {
+                let exe = self.apps[i].exe.clone();
+                self.fav = if self.fav == exe { PathBuf::new() } else { exe };
+                save_setting("favorite", &self.fav.to_string_lossy());
+            }
+            Some(Act::Toggle(i)) => {
+                let exe = self.apps[i].exe.clone();
+                if self.fav == exe { self.fav = PathBuf::new(); save_setting("favorite", ""); }
+                if self.hidden.contains(&exe) { self.hidden.retain(|h| *h != exe) } else { self.hidden.push(exe) }
+                save_paths("apps-hidden", &self.hidden);
+            }
+            Some(Act::Add) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let d = rfd::FileDialog::new().set_title(tr("Вкажіть програму"));
+                    let d = if cfg!(windows) { d.add_filter(tr("Програми"), &["exe"]) } else { d };
+                    if let Some(p) = d.pick_file() { post(&tx, Msg::Custom(p)); }
+                });
+            }
+            Some(Act::Scan) => if !self.scanning { self.scanning = true; find_apps(&self.tx, true); },
+            Some(Act::More) => self.show_hidden ^= true,
+            None => self.dismiss(ctx, area, bar),
+        }
+    }
+    /// Програма, винесена окремою кнопкою.
+    fn favorite(&self) -> Option<usize> { self.apps.iter().position(|a| a.exe == self.fav && a.exe != PathBuf::new()) }
+    /// Кнопка улюбленої програми з її власним значком.
+    fn fav_btn(&self, ui: &mut egui::Ui, i: usize, ext: &str) -> bool {
+        let (p, a) = (self.pal(), &self.apps[i]);
+        let ok = a.reads(ext);
+        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), if ok { Sense::click() } else { Sense::hover() });
+        if ok && resp.hovered() { ui.painter().rect_filled(r, 5.0, p.hover); }
+        let tile = Rect::from_center_size(r.center(), vec2(22.0, 22.0));
+        match self.app_icons.get(&a.exe) {
+            Some(t) => { ui.painter().image(t.id(), tile, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(if ok { 1.0 } else { 0.35 })); }
+            None => {
+                ui.painter().rect_filled(tile, 6.0, p.border);
+                ui.painter().text(tile.center(), Align2::CENTER_CENTER, a.name.chars().next().unwrap_or('?').to_uppercase().to_string(), FontId::new(13.0, FontFamily::Name("b".into())), if ok { p.accent } else { p.dim });
+            }
+        }
+        resp.on_hover_text(if ok { tf("Відкрити в {} (P)", &[&a.name]) } else { tf("{} не відкриває такі файли", &[&a.name]) }).clicked()
+    }
+    /// Зсуви лівої та правої груп кнопок від центра. З улюбленою програмою вони однакової ширини.
+    fn wings(&self) -> (f32, f32) {
+        let fav = self.favorite().is_some();
+// Картка з двома кнопками 78, з однією 44, перемикач 296, проміжки 8: разом рівно стільки, як нижня панель.
+        match (self.files.len() > 1, self.doc.is_some()) { (true, true) => (195.0, if fav { 195.0 } else { 178.0 }), (true, false) => (178.0, 0.0), (false, true) => (if fav { 43.0 } else { 26.0 }, 43.0), _ => (0.0, 0.0) }
+    }
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((text, bad, at)) = &self.toast else { return };
+        let left = std::time::Duration::from_millis(if *bad { 6000 } else { 2500 }).saturating_sub(at.elapsed());
+        if left.is_zero() { self.toast = None; return; }
+        ctx.request_repaint_after(left);
+        let p = self.pal();
+        egui::Area::new("toast".into()).interactable(false).anchor(Align2::CENTER_TOP, vec2(0.0, 62.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.label(RichText::new(text).color(if *bad { p.warn } else { p.text }));
+        }));
+    }
+
+    fn center(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        let card = self.card().inner_margin(Margin::symmetric(28, 22));
+        let bold = |s: String, z: f32| RichText::new(s).family(FontFamily::Name("b".into())).size(z).color(p.text);
+        if let Some(n) = &self.loading {
+            let at = if self.doc.is_some() { (Align2::CENTER_TOP, vec2(0.0, 62.0)) } else { (Align2::CENTER_CENTER, Vec2::ZERO) };
+            egui::Area::new("load".into()).interactable(false).anchor(at.0, at.1).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                ui.label(tf("Відкриваю {}", &[&short(n)]));
+            })));
+            return;
+        }
+        if self.doc.is_some() { return; }
+        egui::Area::new("empty".into()).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| card.show(ui, |ui| {
+            ui.set_width(330.0);
+            ui.vertical_centered(|ui| {
+                match &self.error {
+                    Some((f, e)) => { ui.label(bold(tf("Не вдалося відкрити {}", &[&short(f)]), 15.0)); ui.add_space(4.0); ui.label(RichText::new(msg(e)).color(p.warn)); }
+                    None => { ui.label(bold(tr("Перетягніть сюди 3D-модель").into(), 16.0)); ui.add_space(4.0); ui.label(RichText::new(tr("STL, 3MF, OBJ, STEP, IGES, FBX та десятки інших")).color(p.dim)); }
+                }
+                ui.add_space(14.0);
+                let b = egui::Button::new(bold(tr("Відкрити файл").into(), 13.5).color(ON_YELLOW)).fill(YELLOW).corner_radius(6.0).min_size(vec2(150.0, 34.0));
+                if ui.add(b).clicked() { self.dialog(); }
+                ui.add_space(12.0);
+                ui.label(RichText::new(concat!("Shybka ", env!("CARGO_PKG_VERSION"), "  ·  by gato")).size(11.5).color(p.dim));
+            });
+        }));
+    }
+}
+
+/// Ширина вмісту панелі інформації: стала, довгі назви вкорочуються.
+const INFO: f32 = 190.0;
+/// Довгу назву скорочуємо посередині: початок і розширення лишаються.
+fn short(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    if c.len() <= 36 { return s.into(); }
+    c[..20].iter().chain(&['…']).chain(&c[c.len() - 14..]).collect()
+}
+fn num(v: f32) -> String {
+    if v >= 10_000.0 { return group(v.round() as usize); }
+    let s = if v >= 1000.0 { format!("{v:.1}") } else if v >= 0.1 || v == 0.0 { format!("{v:.2}") } else { format!("{v:.4}") };
+    point(s)
+}
+/// Десятковий знак за мовою.
+fn point(s: String) -> String { if lang::english() { s } else { s.replace('.', ",") } }
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (i, ch) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { o.push(if lang::english() { ',' } else { '\u{a0}' }); } o.push(ch); }
+    o
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(gl) = frame.gl().cloned() { self.messages(ctx, &gl); self.take_shot(ctx, &gl); }
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) { self.open(ctx, p); }
+        self.keys(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.scene(ui));
+        // На весь екран лишається сама модель; панелі повертаються, коли курсор біля них.
+        let full = self.full;
+        let near = |f: fn(Pos2, Rect) -> bool| !full || ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| f(p, i.content_rect())));
+        let (low, high) = (near(|p, r| p.y > r.bottom() - 130.0), near(|p, r| p.y < r.top() + 240.0 && p.x > r.right() - 250.0));
+        if !self.full { self.browser(ctx); self.settings(ctx); }
+        if high { self.compass(ctx); self.camera(ctx); }
+        if near(|p, r| p.y < r.top() + 90.0) { self.top(ctx); self.switcher(ctx); self.apps_bar(ctx); }
+        self.toast(ctx);
+        if low || self.section.is_some() { self.bottom(ctx); }
+        self.center(ctx);
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    if let Some(c) = shybka_preview::cli(&std::env::args().skip(1).collect::<Vec<_>>()) { std::process::exit(c); }
+    lang::set(&setting("lang"));
+    let (tx, rx) = channel();
+    // Читаємо файл ще до появи вікна: обидва процеси йдуть паралельно.
+    let arg = std::env::args_os().nth(1).map(PathBuf::from);
+    let name = arg.as_deref().map(fname);
+    if let Some(p) = arg { start(&tx, p); }
+    let icon = egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 };
+    let opt = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([760.0, 460.0]).with_icon(icon).with_drag_and_drop(true),
+        centered: true,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("Shybka", opt, Box::new(|cc| Ok(Box::new(App::new(cc, tx, rx, name)?)))) {
+        eprintln!("{e}");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Shybka")
+            .set_description(tf("Не вдалося запустити графіку. Потрібна підтримка OpenGL 3.0, спробуйте оновити драйвер відеокарти.\n\n{}", &[&e])).show();
+    }
+}

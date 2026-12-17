@@ -1,0 +1,135 @@
+[workspace]
+members = ["crates/core", "crates/cad", "crates/thumb", "crates/fix"]
+exclude = ["vendor/eframe", "crates/setup"]
+
+[package]
+name = "shybka"
+version = "0.8.0"
+edition = "2021"
+description = "Швидкий переглядач 3D-моделей"
+authors = ["gato"]
+license = "Apache-2.0"
+
+[dependencies]
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+shybka-core = { path = "crates/core" }
+eframe = { version = "0.33", default-features = false, features = ["glow", "x11"] }
+egui = { version = "0.33", default-features = false }
+glam = "0.30"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+shybka-preview = { path = "crates/fix" }
+windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Networking_WinHttp"] }
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# Власна копія eframe з однією зміною: пробує й старіші версії OpenGL.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+
+[profile.release]
+opt-level = 3
+# Без LTO: швидкість та сама, а збірка вкладається в 8 ГБ пам'яті.
+lto = false
+codegen-units = 16
+strip = true
+
+# Збірка для користувачів: `cargo build --profile dist --workspace`. Читачі CAD стиснуті за розміром,
+# малювання й побудова сіток лишаються на повній швидкості.
+[profile.dist]
+inherits = "release"
+
+[profile.dist.package.cadmpeg-core]
+opt-level = "s"
+codegen-units = 4
+
+# Багато дрібних частин: інакше збірці не вистачає 8 ГБ пам'яті.
+[profile.dist.package.cadmpeg-ir]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-container]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-parasolid]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-asm]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-protein]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-registry]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-freecad]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-f3d]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-inventor]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-solidedge]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-sldprt]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-catia]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-nx]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-rhino]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-step]
+opt-level = "s"
+codegen-units = 96
+
+[profile.dist.package.cadmpeg-codec-iges]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-sat]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-pvz]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-edrawings]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-alibre]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-usd]
+opt-level = "s"
+codegen-units = 4
+

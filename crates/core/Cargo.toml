@@ -1,0 +1,24 @@
+[package]
+name = "shybka-core"
+version = "0.8.0"
+edition = "2021"
+authors = ["gato"]
+license = "Apache-2.0"
+description = "Читання 3D-форматів і аналіз сіток для Shybka"
+
+[dependencies]
+glam = "0.30"
+rayon = "1.10"
+memchr = "2"
+fast-float2 = "0.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
+# Бібліотека CAD-форматів підвантажується за потреби.
+libloading = "0.8"
+
+[build-dependencies]
+cc = "1"
+cmake = "0.1"
