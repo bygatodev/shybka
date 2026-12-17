@@ -1,6 +1,7 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Shybka</h1>
 <p align="center">A fast, simple 3D model viewer for Windows.<br><a href="README.uk.md">Українською</a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.png" width="380" alt="Download Shybka for Windows"></a><br><a href="https://github.com/bygatodev/shybka/releases">What's new and all versions</a></p>
 
 ![Shybka with a model open](docs/main.png)
 

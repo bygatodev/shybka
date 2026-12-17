@@ -1,6 +1,7 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Шибка</h1>
 <p align="center">Швидкий і простий переглядач 3D-моделей для Windows.<br><a href="README.md">In English</a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Шибку для Windows"></a><br><a href="https://github.com/bygatodev/shybka/releases">Що нового та всі версії</a></p>
 
 ![Шибка з відкритою моделлю](docs/main.uk.png)
 
