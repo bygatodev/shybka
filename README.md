@@ -4,6 +4,12 @@
 
 ![Shybka with a model open](docs/main.png)
 
+| Pick a filament, the rest turns see-through | Negative volumes, modifiers and supports |
+| --- | --- |
+| ![](docs/filaments.png) | ![](docs/helpers.png) |
+| **Section plane with a filled cut** | **Ruler that snaps to holes, edges and faces** |
+| ![](docs/section.png) | ![](docs/measure.png) |
+
 *Shybka* (шибка, "SHIB-ka") is Ukrainian for a windowpane: open a file and look through.
 
 The interface is in English and Ukrainian. It follows the Windows language and can be switched in settings.
@@ -12,9 +18,9 @@ The interface is in English and Ukrainian. It follows the Windows language and c
 
 - Opens 67 file types, from STL, 3MF and OBJ to STEP, IGES and FBX
 - Shows model previews instead of file icons in Windows Explorer
-- Shows the colors of 3MF models painted in Bambu Studio, OrcaSlicer and PrusaSlicer
-- Reads slicer projects: hide or show paint, filaments, plates, negative volumes and modifiers
-- Sizes in millimetres or inches, recent files with previews on the start screen
+- Understands Bambu Studio, OrcaSlicer and PrusaSlicer projects, see [below](#slicer-projects)
+- Keeps recent files with previews on the start screen
+- Gives sizes, area and volume in millimetres or inches
 - Flips through the models in a folder with the arrow keys
 - Measures with a ruler that snaps to faces, edges, holes and corners
 - Cuts the model with a section plane and fills the cut
@@ -23,11 +29,20 @@ The interface is in English and Ukrainian. It follows the Windows language and c
 - Reloads the model when another program changes the file, keeping the view
 - Takes snapshots, with a transparent background if you like
 - Has three themes: dark, night and light
-- Adapts drawing quality to slower graphics cards, or lets you choose between speed and quality; OpenGL 3.0 and up
+- Keeps heavy models moving smoothly: adapts drawing quality to slower graphics cards, or lets you choose between speed and quality; OpenGL 3.0 and up
 - Repairs Explorer previews when something on the computer breaks them
-- Finds new versions and updates with one button
+- Finds new versions, updates with one button and shows what is new
 
-![Section plane through a model](docs/section.png)
+## Slicer projects
+
+When a 3MF file holds slicer data, a **Slicer** group appears next to the bottom bar. It shows only the buttons this model has data for:
+
+- **Paint:** colours painted with a brush, or the plain filament colours instead
+- **Filaments:** click a colour to keep it solid while everything else turns see-through; click again to bring it all back. The eye fades a single filament
+- **Plates** (Bambu Studio, OrcaSlicer): all of them, one at a time, or only what lies off the plates
+- **Helper parts:** negative volumes in red, modifiers in green, support enforcers in yellow, support blockers in blue
+
+Anything hidden or see-through, and every helper part, is left out of the sizes and of saved files.
 
 ## Install
 
@@ -41,7 +56,7 @@ Once a day the program asks GitHub whether there is a new version. This is its o
 
 ## Formats
 
-- **3D printing and meshes:** STL, 3MF (including Bambu Studio and OrcaSlicer projects), OBJ, PLY, OFF, AMF, GLB, glTF
+- **3D printing and meshes:** STL, 3MF (including Bambu Studio, OrcaSlicer and PrusaSlicer projects), OBJ, PLY, OFF, AMF, GLB, glTF
 - **CAD:** STEP, IGES, FreeCAD, Rhino 3DM, Fusion 360 F3D, SolidWorks SLDPRT, Inventor IPT, CATIA CATPart, NX PRT, Solid Edge, Alibre, ACIS SAT, eDrawings, Creo View, OpenUSD
 - **3D graphics:** FBX, DAE, 3DS, Blender, LightWave, X, X3D, VRML, IFC, DXF and more
 
@@ -87,7 +102,7 @@ The result is `crates/setup/target/release/shybka-setup.exe`.
 
 | Folder | What is inside |
 | --- | --- |
-| `src` | The program: interface, camera, drawing, icons, slicers |
+| `src` | The program: interface, camera, drawing, icons, slicers, the Slicer group (`slicebar.rs`), recent files, "What's new" (`news.rs`) |
 | `crates/core` | Mesh readers, analysis, ruler, thumbnails |
 | `crates/cad` | CAD formats, loaded only when needed |
 | `crates/thumb` | Explorer preview handler |
