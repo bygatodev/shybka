@@ -76,7 +76,24 @@ const WORDS: &[(&str, &str)] = &[
     ("Клацніть, щоб сховати або показати.\nПодвійне клацання - лише це тіло.", "Click to hide or show.\nDouble-click to show only this part."),
     ("Ширина X", "Width X"), ("Глибина Y", "Depth Y"), ("Висота Z", "Height Z"), ("Об'єм", "Volume"), ("Площа", "Area"), ("Відкриті ребра", "Open edges"),
     ("Пропущено граней", "Skipped faces"), ("Трикутники", "Triangles"), ("Відкрито за", "Opened in"), ("Тіло {}", "Part {}"),
-    ("Усе тіло {} × {} × {} мм", "Whole part {} × {} × {} mm"),
+    ("Усе тіло {}", "Whole part {}"), ("мм", "mm"), ("дюйми", "inches"),
+    // слайсер
+    ("Слайсер", "Slicer"), ("Фарба. Показати кольори самих філаментів", "Paint. Show the filament colours instead"), ("Показати фарбу", "Show paint"), ("Філаменти", "Filaments"), ("Столи", "Plates"), ("Усі столи", "All plates"), ("Стіл {}", "Plate {}"), ("Поза столами", "Off the plates"),
+    ("Показати службові частини: від'ємні об'єми, модифікатори, підтримки", "Show helper parts: negative volumes, modifiers, supports"), ("Сховати службові частини", "Hide helper parts"), ("Від'ємний об'єм", "Negative volume"), ("Модифікатор", "Modifier"), ("Примусова підтримка", "Support enforcer"), ("Без підтримки", "Support blocker"), ("Клацніть, щоб виділити цей колір: решта стане прозорою.\nЩе раз - показати все.", "Click to highlight this colour: the rest turns see-through.\nClick again to show everything."), ("Зробити прозорим", "Make see-through"), ("Показати", "Show"),
+    // що нового
+    ("Що нового", "What's new"), ("Що нового в Shybka {}", "What's new in Shybka {}"), ("Зрозуміло", "Got it"), ("Нове", "New"), ("Змінено", "Changed"), ("Виправлено", "Fixed"),
+    ("Меню «Слайсер» для 3MF: фарба, філаменти, столи, від'ємні об'єми, модифікатори й підтримки", "Slicer menu for 3MF: paint, filaments, plates, negative volumes, modifiers and supports"),
+    ("Вибраний філамент лишається яскравим, решта стає прозорою", "The filament you pick stays bright while the rest turns see-through"),
+    ("Останні файли з прев'ю на стартовому екрані", "Recent files with previews on the start screen"), ("Розміри в дюймах: перемикач у лівій картці", "Sizes in inches: the switch is in the left card"),
+    ("Нижня панель: спершу інструменти, потім вигляд і сцена", "Bottom bar: tools first, then view and scene"),
+    ("Важкі й розфарбовані моделі рухаються плавніше, особливо на слабких комп'ютерах", "Heavy and painted models move more smoothly, especially on slower computers"),
+    ("Після зупинки повна якість повертається м'яко", "Full quality fades back in after you stop"),
+    ("Деякі пошкоджені 3MF, VRML і glTF більше не підвішують програму", "Some damaged 3MF, VRML and glTF files no longer freeze the app"),
+    ("На вирізаних у слайсері отворах немає зайвих смужок", "Holes cut in a slicer no longer show stray stripes"),
+    ("Поверхні різного кольору на одній висоті більше не мерехтять", "Surfaces of different colours at the same height no longer flicker"),
+    ("Кольори філаментів не зсуваються, якщо один із них не вказано", "Filament colours no longer shift when one of them is missing"),
+    // останні файли
+    ("Останні файли", "Recent files"), ("Плитками", "As tiles"), ("Списком", "As a list"), ("Не показувати й стерти список", "Do not show and clear the list"),
     // нижня панель
     ("Інструменти", "Tools"), ("Сцена", "Scene"), ("Вигляд", "View"), ("Показати все (F)", "Fit to view (F)"), ("На весь екран (F11)", "Full screen (F11)"), ("Розріз (X)", "Section (X)"),
     ("Лінійка: грані, ребра, отвори (M)", "Ruler: faces, edges, holes (M)"), ("Паралельна проєкція. Увімкнути перспективу", "Parallel projection. Switch to perspective"),
@@ -161,14 +178,14 @@ mod tests {
     fn everything_is_translated() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut miss = vec![];
-        for f in ["src/main.rs", "src/panels.rs", "src/update.rs", "src/slicer.rs", "crates/setup/src/main.rs", "crates/core/src/load.rs", "crates/core/src/feature.rs", "crates/core/src/formats.rs", "crates/core/src/assimp.rs", "crates/core/src/cad.rs", "crates/core/src/vrml.rs", "crates/cad/src/lib.rs", "crates/cad/src/read.rs"] {
+        for f in ["src/main.rs", "src/panels.rs", "src/recent.rs", "src/news.rs", "src/slicebar.rs", "src/update.rs", "src/slicer.rs", "crates/setup/src/main.rs", "crates/core/src/load.rs", "crates/core/src/feature.rs", "crates/core/src/formats.rs", "crates/core/src/assimp.rs", "crates/core/src/cad.rs", "crates/core/src/vrml.rs", "crates/cad/src/lib.rs", "crates/cad/src/read.rs"] {
             for s in literals(&std::fs::read_to_string(format!("{root}/{f}")).unwrap()) {
                 // `{e}`, `{x}` у рядках рушія відповідають `{}` у таблиці.
                 let mut k = String::new();
                 let mut skip = false;
                 for c in s.chars() { match c { '{' => { skip = true; k.push_str("{}") } '}' => skip = false, _ if skip => {}, _ => k.push(c) } }
-                // Ці назви теми пишуться лише у файл налаштувань.
-                if ["Темна", "Нічна", "Світла", "Українська", "OneDriveРобочий стіл"].contains(&k.as_str()) { continue; }
+                // Ці слова не показуються: назви теми йдуть у файл налаштувань, назви столів порівнюються з файлом.
+                if ["Темна", "Нічна", "Світла", "Українська", "стіл", "стол", "OneDriveРобочий стіл"].contains(&k.as_str()) { continue; }
                 if !table().contains_key(k.as_str()) { miss.push(format!("{f}: {k}")); }
             }
         }

@@ -42,13 +42,15 @@ impl<'a> P<'a> {
     }
     /// Вузол, чия назва вже прочитана.
     fn node(&mut self, first: &[u8], depth: u32) -> Option<Rc<Node>> {
+        // Перевірка на вході: ланцюг «DEF a DEF b …» теж вкладеність і може вичерпати стек.
+        if depth > 200 { return None; }
         let s = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
         match first {
             b"USE" => { let n = s(self.next()?); return self.defs.get(&n).cloned(); }
             b"DEF" => {
                 let n = s(self.next()?);
                 let k = self.next()?;
-                let r = self.node(k, depth)?;
+                let r = self.node(k, depth + 1)?;
                 self.defs.insert(n, r.clone());
                 return Some(r);
             }
@@ -59,7 +61,6 @@ impl<'a> P<'a> {
         if self.peek() != Some(b"{") { return None; }
         self.next();
         let mut out = Node { kind: s(first), ..Default::default() };
-        if depth > 200 { return None; }
         loop {
             let f = self.next()?;
             if f == b"}" { break; }
@@ -99,7 +100,7 @@ impl<'a> P<'a> {
 
 /// Стан VRML 1.0: останні координати й матеріал діють на наступні фігури.
 #[derive(Clone, Default)]
-struct State { m: Mat4, pts: Option<Rc<Node>>, color: Option<[u8; 3]> }
+struct State { steps: Rc<std::cell::Cell<u32>>, m: Mat4, pts: Option<Rc<Node>>, color: Option<[u8; 3]> }
 
 fn rgb(v: &[f32]) -> Option<[u8; 3]> { (v.len() >= 3).then(|| [v[0], v[1], v[2]].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)) }
 
@@ -152,7 +153,9 @@ fn shape(n: &Node, st: &State, out: &mut Vec<Part>) {
 }
 
 fn walk(n: &Rc<Node>, st: &mut State, out: &mut Vec<Part>, depth: u32) {
-    if depth > 200 || out.len() > 20_000 { return; }
+    // Той самий вузол можна вставляти багато разів, тож обхід порожніх груп не мав би кінця.
+    st.steps.set(st.steps.get() + 1);
+    if depth > 200 || out.len() > 20_000 || st.steps.get() > 1_000_000 { return; }
     match n.kind.as_str() {
         "Transform" => {
             let (c, so) = (n.v3("center", Vec3::ZERO), n.rot("scaleOrientation"));
@@ -190,4 +193,17 @@ pub fn load(data: &[u8]) -> Result<Vec<Part>, String> {
     let mut out = vec![];
     while let Some(t) = p.next() { if let Some(n) = p.node(t, 0) { walk(&n, &mut st, &mut out, 0); } }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hostile_nesting_ends() {
+        let mut t = String::from("#VRML V2.0 utf8\nDEF n0 Group { children [] }\n");
+        for i in 1..40 { t += &format!("DEF n{i} Group {{ children [ {} ] }}\n", format!("USE n{} ", i - 1).repeat(10)); }
+        t += "Shape { geometry Box {} }\n";
+        super::load(t.as_bytes()).unwrap();
+        super::load(format!("#VRML V2.0 utf8\n{}", "DEF a ".repeat(2_000_000)).as_bytes()).unwrap();
+        assert_eq!(super::load(b"#VRML V2.0 utf8\nDEF a Shape { geometry Box {} } USE a").unwrap().len(), 2);
+    }
 }

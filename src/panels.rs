@@ -7,7 +7,7 @@ use crate::update::State;
 use shybka_core::export;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Menu { None, Apps, Save, Shot, Settings }
+pub enum Menu { None, Apps, Save, Shot, Settings, Fils, Plates, News }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shot { Copy, Save }
 /// Стан прев'ю у Провіднику.
@@ -45,7 +45,9 @@ impl App {
     /// Відкрити й зберегти: ліворуч від перемикача, а без моделі сама кнопка «Відкрити».
     pub fn top(&mut self, ctx: &egui::Context) {
         let has = self.doc.is_some();
-        let bar = egui::Area::new("top".into()).anchor(Align2::CENTER_TOP, vec2(-self.wings().0, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+        // Без моделі тут сама кнопка «Відкрити», а поруч, якщо є що гортати, перемикач.
+        let x = if has { self.span(ctx).0 } else { (ctx.content_rect().width() * 0.5).round() - if self.files.len() > 1 { 174.0 } else { 22.0 } };
+        let bar = egui::Area::new("top".into()).fixed_pos(pos2(x, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if self.btn(ui, Icon::Open, false, tr("Відкрити файл (O)")) { self.menu = Menu::None; self.dialog(); }
             if has && self.btn(ui, Icon::Save, self.menu == Menu::Save, tr("Зберегти як (Ctrl+S)")) { self.toggle(Menu::Save); }
@@ -57,7 +59,7 @@ impl App {
             for (e, n) in [("stl", "для друку"), ("3mf", "з кольорами й деталями"), ("obj", "для 3D-програм"), ("ply", "з кольорами")] {
                 if self.row(ui, 244.0, Icon::Save, &e.to_uppercase(), tr(n)) { pick = Some(e); }
             }
-            if self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| !i.visible)) {
+            if self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| i.part.role == Role::Normal && !self.view.body(i))) {
                 let (r, _) = ui.allocate_exact_size(vec2(244.0, 24.0), Sense::hover());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, tr("Приховані деталі не зберігаються"), FontId::proportional(12.0), self.pal().dim);
             }
@@ -67,7 +69,7 @@ impl App {
 
     fn save_as(&mut self, ext: &'static str) {
         let Some(d) = &self.doc else { return };
-        let parts: Vec<Arc<Part>> = d.items.iter().filter(|i| i.visible).map(|i| i.part.clone()).collect();
+        let parts: Vec<Arc<Part>> = d.items.iter().filter(|i| self.view.body(i)).map(|i| i.part.clone()).collect();
         if parts.is_empty() { return; }
         let (m, tx) = (self.model(), self.tx.clone());
         let (dir, stem) = (d.path.parent().map(Path::to_path_buf), d.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
@@ -139,6 +141,74 @@ impl App {
         });
     }
 
+    // ---------- останні файли ----------
+
+    /// Заголовок, три кнопки вигляду й самі файли: плитками або списком.
+    pub fn recents(&mut self, ui: &mut egui::Ui) {
+        use crate::recent::{self, View};
+        let p = self.pal();
+        ui.add_space(14.0);
+        ui.label(RichText::new(tr("Останні файли")).font(bold(13.5)).color(p.text));
+        ui.add_space(4.0);
+        let (r, _) = ui.allocate_exact_size(vec2(100.0, 30.0), Sense::hover());
+        let mut pick = None;
+        {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (v, i, t) in [(View::Tiles, Icon::Tiles, "Плитками"), (View::List, Icon::List, "Списком"), (View::Off, Icon::EyeOff, "Не показувати й стерти список")] {
+                if self.btn(&mut ui, i, self.recent_view == v, tr(t)) { pick = Some(v); }
+            }
+        }
+        if let Some(v) = pick.filter(|v| *v != self.recent_view) {
+            self.recent_view = v;
+            v.save();
+            if v == View::Off { self.recent.clear(); recent::forget(); }
+        }
+        if self.recent_view == View::Off || self.recent.is_empty() { return; }
+        ui.add_space(8.0);
+        let mut open = None;
+        let tip = |p: &Path| format!("{}\n{}", fname(p), p.parent().map(|d| d.to_string_lossy()).unwrap_or_default());
+        let name = |ui: &egui::Ui, p: &Path, w: f32, col| egui::WidgetText::from(RichText::new(fname(p)).size(12.5).color(col)).into_galley(ui, Some(egui::TextWrapMode::Truncate), w, egui::TextStyle::Body);
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        if self.recent_view == View::List {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (f, shot) in &self.recent {
+                let (r, resp) = ui.allocate_exact_size(vec2(TILE * 3.0 + 16.0, 28.0), Sense::click());
+                if resp.hovered() { ui.painter().rect_filled(r, 6.0, p.hover); }
+                let pic = Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(22.0, 22.0));
+                if let Some(t) = shot { ui.painter().image(t.id(), pic, full, Color32::WHITE); } else { icons::paint(ui.painter(), pic.shrink(2.0), Icon::Edges, p.dim, p.dim); }
+                let g = name(ui, f, 250.0, p.text);
+                ui.painter().galley(pos2(r.left() + 38.0, r.center().y - g.size().y * 0.5), g, p.text);
+                let dir = f.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+                let g = egui::WidgetText::from(RichText::new(dir).size(12.0).color(p.dim)).into_galley(ui, Some(egui::TextWrapMode::Truncate), 150.0, egui::TextStyle::Body);
+                ui.painter().galley(pos2(r.right() - 10.0 - g.size().x, r.center().y - g.size().y * 0.5), g, p.dim);
+                if resp.on_hover_text(tip(f)).clicked() { open = Some(f.clone()); }
+            }
+        } else {
+            // У низькому вікні плитки нижчі, а якщо й так тісно, лишається один ряд.
+            let room = ui.ctx().content_rect().height() - 390.0;
+            let two = self.recent.len() > 3 && room >= 148.0;
+            let h = (if two { (room - 8.0) * 0.5 } else { room }).clamp(70.0, 130.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for row in self.recent.chunks(3).take(if two { 2 } else { 1 }) {
+                let n = row.len() as f32;
+                let (line, _) = ui.allocate_exact_size(vec2(n * TILE + (n - 1.0) * 8.0, h), Sense::hover());
+                for (k, (f, shot)) in row.iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(line.left() + k as f32 * (TILE + 8.0), line.top()), vec2(TILE, h));
+                    let resp = ui.interact(r, ui.id().with(("recent", f)), Sense::click());
+                    ui.painter().rect(r, 7.0, if resp.hovered() { p.border } else { p.hover }, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
+                    let side = h - 32.0;
+                    let pic = Rect::from_center_size(pos2(r.center().x, r.top() + 5.0 + side * 0.5), vec2(side, side));
+                    if let Some(t) = shot { ui.painter().image(t.id(), pic, full, Color32::WHITE); } else { icons::paint(ui.painter(), Rect::from_center_size(pic.center(), vec2(32.0, 32.0)), Icon::Edges, p.dim, p.dim); }
+                    let g = name(ui, f, TILE - 16.0, p.text);
+                    ui.painter().galley(pos2(r.center().x - g.size().x * 0.5, r.bottom() - 15.0 - g.size().y * 0.5), g, p.text);
+                    if resp.on_hover_text(tip(f)).clicked() { open = Some(f.clone()); }
+                }
+            }
+        }
+        if let Some(f) = open { self.open(&ui.ctx().clone(), f, true); }
+    }
+
     // ---------- налаштування ----------
 
     fn run_previews(&mut self, arg: &'static str, asked: bool) {
@@ -207,7 +277,7 @@ impl App {
             let card = { let r = self.ren.lock().unwrap(); r.card.split("/PCIe").next().unwrap_or_default().to_string() };
             match self.gpus.clone() {
                 Some((low, high)) if !high.is_empty() => {
-                    if let Some(n) = self.segments(ui, "gpu", &[tr("Авто"), tr("Вбудована"), tr("Окрема")], self.gpu as usize) { self.gpu = n as u8; sys::set_gpu(self.gpu); }
+                    if let Some(n) = self.segments(ui, "gpu", vec2(W, 30.0), &[tr("Авто"), tr("Вбудована"), tr("Окрема")], self.gpu as usize) { self.gpu = n as u8; sys::set_gpu(self.gpu); }
                     self.note(ui, match self.gpu { 1 => &low, 2 => &high, _ => tr("Вирішує Windows") });
                     if self.gpu != self.gpu_start {
                         ui.horizontal(|ui| {
@@ -226,7 +296,7 @@ impl App {
             self.head(ui, tr("Мова"));
             const LANGS: [&str; 3] = ["auto", "uk", "en"];
             let now = LANGS.iter().position(|l| *l == setting("lang")).unwrap_or(0);
-            if let Some(n) = self.segments(ui, "lang", &[tr("Авто"), "Українська", "English"], now) {
+            if let Some(n) = self.segments(ui, "lang", vec2(W, 30.0), &[tr("Авто"), "Українська", "English"], now) {
                 save_setting("lang", LANGS[n]);
                 lang::set(LANGS[n]);
                 self.retitle(ctx);
@@ -257,10 +327,12 @@ impl App {
             }
             line(ui);
             if self.fresh.is_none() { self.updates(ui); line(ui); }
-            let (r, _) = ui.allocate_exact_size(vec2(W, 16.0), Sense::hover());
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Shybka {VERSION}  ·  by gato"), FontId::proportional(12.5), p.dim);
+            // Номер версії відкриває «Що нового».
+            let (r, resp) = ui.allocate_exact_size(vec2(W, 16.0), Sense::click());
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Shybka {VERSION}  ·  by gato"), FontId::proportional(12.5), if resp.hovered() { p.text } else { p.dim });
+            if resp.on_hover_text(tr("Що нового")).clicked() { self.menu = Menu::News; }
         }))).response.rect;
-        self.dismiss(ctx, area, bar);
+        if self.menu == Menu::Settings { self.dismiss(ctx, area, bar); }
     }
     // ---------- оновлення ----------
 
@@ -372,11 +444,11 @@ impl App {
         resp.clicked()
     }
     /// Вибір одного з кількох рівних варіантів.
-    fn segments(&self, ui: &mut egui::Ui, id: &str, names: &[&str], now: usize) -> Option<usize> {
+    pub fn segments(&self, ui: &mut egui::Ui, id: &str, size: Vec2, names: &[&str], now: usize) -> Option<usize> {
         let p = self.pal();
-        let (r, _) = ui.allocate_exact_size(vec2(W, 30.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(r, 7.0, p.hover);
-        let w = W / names.len() as f32;
+        let w = size.x / names.len() as f32;
         let mut out = None;
         for (i, n) in names.iter().enumerate() {
             let q = Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w, r.height()));

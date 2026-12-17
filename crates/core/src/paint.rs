@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-type Rgb = [u8; 3];
+/// Колір і номер філамента.
+type Ink = [u8; 4];
 /// Глибше слайсери не ділять; далі - лише пошкоджений файл.
 const DEEP: u32 = 32;
 const MAX_OUT: usize = 30_000_000;
@@ -36,7 +37,7 @@ fn tree(s: &[u8]) -> Option<Node> {
 }
 impl Node {
     /// Колір, якщо він один на весь трикутник.
-    fn single(&self, col: &impl Fn(u16) -> Rgb) -> Option<Rgb> {
+    fn single(&self, col: &impl Fn(u16) -> Ink) -> Option<Ink> {
         match self {
             Node::Leaf(n) => Some(col(*n)),
             Node::Split { kids, .. } => { let c = kids[0].single(col)?; kids[1..].iter().all(|k| k.single(col) == Some(c)).then_some(c) }
@@ -63,7 +64,7 @@ impl Mesh {
             pos.len() as u32 - 1
         })
     }
-    fn split(&mut self, n: &Node, t: [u32; 3], col: &impl Fn(u16) -> Rgb, out: &mut Vec<([u32; 3], Rgb)>) {
+    fn split(&mut self, n: &Node, t: [u32; 3], col: &impl Fn(u16) -> Ink, out: &mut Vec<([u32; 3], Ink)>) {
         if let Some(c) = n.single(col) { out.push((t, c)); return; }
         let Node::Split { sides, special, kids } = n else { return };
         let s = *special as usize;
@@ -91,7 +92,7 @@ impl Mesh {
 
 /// Розфарбовує тіло. `marks` - номер трикутника й рядок з деревом, за зростанням номерів; `base` - колір трикутника
 /// без фарби, `fil` - колір філамента. Початкова сітка лишається в `Part::base`: за нею рахуються розміри й об'єм.
-pub fn apply(mut p: Part, marks: &[(u32, Box<[u8]>)], base: impl Fn(usize) -> Rgb, fil: impl Fn(u16) -> Rgb) -> Part {
+pub fn apply(mut p: Part, marks: &[(u32, Box<[u8]>)], base: impl Fn(usize) -> Ink, fil: impl Fn(u16) -> Ink) -> Part {
     let ok = |t: &[u32]| t.iter().all(|i| p.pos.get(*i as usize).is_some_and(|v| v.iter().all(|c| c.is_finite())));
     let good: Vec<u32> = (0..p.idx.len() as u32 / 3).filter(|t| ok(&p.idx[*t as usize * 3..*t as usize * 3 + 3])).collect();
     p.idx = good.iter().flat_map(|t| { let t = *t as usize * 3; [p.idx[t], p.idx[t + 1], p.idx[t + 2]] }).collect();
@@ -107,36 +108,38 @@ pub fn apply(mut p: Part, marks: &[(u32, Box<[u8]>)], base: impl Fn(usize) -> Rg
     }
     (p.pos, p.idx) = (pos, idx);
     let Some(&(_, first)) = leaves.first() else { return p };
-    if leaves.iter().all(|l| l.1 == first) { p.color = Some(first); return p; }
+    // Фарба того ж філамента нічого не міняє.
+    if leaves.iter().all(|l| l.1 == first) && good.first().is_some_and(|t| base(*t as usize) == first) { p.color = Some([first[0], first[1], first[2]]); return p; }
     let whole = Part { name: p.name.clone(), color: p.color, pos: std::mem::take(&mut p.pos), idx: std::mem::take(&mut p.idx), ..Default::default() };
     let mut one = vec![];
     for (t, c) in leaves {
         m.close(t, &mut one);
         for t in one.drain(..) {
             p.pos.extend(t.map(|i| m.pos[i as usize]));
-            p.vcol.extend([[c[0], c[1], c[2], 255]; 3]);
+            p.vcol.extend([c; 3]);
         }
     }
+    p.mapped = true;
     p.base = Some(Arc::new(whole));
     p
 }
 
 /// Кольори, коли у файлі їх немає: головне, щоб фарбу було видно.
-pub const SPARE: [Rgb; 8] = [[235, 120, 40], [60, 130, 220], [70, 170, 90], [215, 65, 70], [235, 200, 60], [145, 95, 190], [60, 180, 180], [235, 235, 230]];
+pub const SPARE: [[u8; 3]; 8] = [[235, 120, 40], [60, 130, 220], [70, 170, 90], [215, 65, 70], [235, 200, 60], [145, 95, 190], [60, 180, 180], [235, 235, 230]];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::analyze;
     use glam::Vec3;
-    const PLAIN: Rgb = [9, 9, 9];
-    fn fil(n: u16) -> Rgb { [n as u8 * 10, 0, 0] }
+    const PLAIN: Ink = [9, 9, 9, 1];
+    fn fil(n: u16) -> Ink { [n as u8 * 10, 0, 0, n as u8] }
     fn tetra() -> Part {
         Part { pos: vec![[0.0; 3], [8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]], idx: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], ..Default::default() }
     }
     fn paint(s: &str) -> Part { apply(tetra(), &[(0, s.as_bytes().into())], |_| PLAIN, fil) }
-    fn area(p: &Part, c: Rgb) -> f32 {
-        (0..p.tris()).filter(|t| p.vcol[t * 3][..3] == c).map(|t| { let [a, b, c] = p.tri(t); (b - a).cross(c - a).length() * 0.5 }).sum()
+    fn area(p: &Part, c: Ink) -> f32 {
+        (0..p.tris()).filter(|t| p.vcol[t * 3] == c).map(|t| { let [a, b, c] = p.tri(t); (b - a).cross(c - a).length() * 0.5 }).sum()
     }
     #[test]
     fn whole_triangles() {
@@ -150,7 +153,7 @@ mod tests {
     #[test]
     fn split_triangles_stay_closed() {
         // Вершини нульового трикутника: (0,0), (0,8), (8,0). Частини в рядку стоять у тому ж порядку, у якому їх ділить слайсер.
-        let where_is = |p: &Part, n: u16| -> Vec<Vec3> { (0..p.tris()).filter(|t| p.vcol[t * 3][..3] == fil(n)).flat_map(|t| p.tri(t)).collect() };
+        let where_is = |p: &Part, n: u16| -> Vec<Vec3> { (0..p.tris()).filter(|t| p.vcol[t * 3] == fil(n)).flat_map(|t| p.tri(t)).collect() };
         for (s, size) in [("481", 16.0), ("4802", 8.0), ("40003", 8.0), ("44803", 8.0)] {
             let p = paint(s);
             assert_eq!(area(&p, fil(1)), if s == "44803" { 16.0 } else { size }, "{s}");
@@ -168,7 +171,7 @@ mod tests {
     }
     #[test]
     fn broken_strings_change_nothing() {
-        for s in ["", "3", "zz", "00003x", "D", "C", &"3".repeat(5000)] { assert_eq!(paint(s).color, Some(PLAIN), "{s}"); }
+        for s in ["", "3", "zz", "00003x", "D", "C", &"3".repeat(5000)] { assert_eq!(paint(s).color, Some([9, 9, 9]), "{s}"); }
         let mut t = tetra();
         t.idx[0] = 99;
         let p = apply(t, &[(0, (*b"4").into()), (1, (*b"8").into()), (77, (*b"8").into())], |_| PLAIN, fil);

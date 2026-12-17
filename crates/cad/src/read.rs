@@ -170,7 +170,7 @@ fn build(ir: &CadIr, stem: &str) -> Result<Loaded, String> {
     for (i, p) in parts.iter_mut().enumerate() {
         if p.name.trim().is_empty() && i == 0 { p.name = stem.into(); }
     }
-    Ok(Loaded { parts, skipped })
+    Ok(Loaded { parts, skipped, ..Default::default() })
 }
 
 fn mat(r: [[f64; 4]; 4]) -> DMat4 { DMat4::from_cols(DVec4::from(r[0]), DVec4::from(r[1]), DVec4::from(r[2]), DVec4::from(r[3])).transpose() }

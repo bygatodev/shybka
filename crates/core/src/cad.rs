@@ -45,5 +45,5 @@ pub fn load(data: &[u8], ext: &str, stem: &str) -> Result<Loaded, String> {
         let f = lib.get::<Entry>(b"shybka_cad_load\0").map_err(|e| e.to_string())?;
         f(data.as_ptr(), data.len(), ext.as_ptr(), ext.len(), stem.as_ptr(), stem.len(), &mut out as *mut Out as *mut c_void, part, fail)
     };
-    if n < 0 { Err(out.err) } else { Ok(Loaded { parts: out.parts, skipped: n as usize }) }
+    if n < 0 { Err(out.err) } else { Ok(Loaded { parts: out.parts, skipped: n as usize, ..Default::default() }) }
 }

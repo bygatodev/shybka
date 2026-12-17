@@ -3,7 +3,10 @@ mod camera;
 mod gl;
 mod icons;
 mod lang;
+mod news;
 mod panels;
+mod recent;
+mod slicebar;
 mod slicer;
 mod sys;
 mod update;
@@ -16,14 +19,15 @@ use glam::{Mat4, Vec3};
 use icons::Icon;
 use lang::{msg, tf, tr};
 use panels::{Menu, Previews, Shot};
+use slicebar::{Show, SIDE};
 use slicer::Slicer;
-use shybka_core::load::{self, Loaded, Part};
+use shybka_core::load::{self, Part, Print, Role};
 use shybka_core::mesh::{self, Stats};
 use shybka_core::feature::{between, Feature, Kind, Topo, Unit};
 use shybka_core::formats;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -97,13 +101,14 @@ fn rgb(c: Color32) -> [f32; 3] { [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0)
 // ---------- фонове завантаження ----------
 
 enum Msg {
-    Loaded { gen: u64, path: PathBuf, res: Result<(Vec<Arc<Part>>, usize), String>, ms: u128 },
-    Refined { gen: u64, i: usize, part: Option<Arc<Part>>, lines: Vec<[f32; 3]>, lod: [Vec<u32>; 2], chunks: Vec<mesh::Chunk>, outward: bool, stats: Stats, edges: bool },
+    Loaded { gen: u64, path: PathBuf, res: Result<Model, String>, ms: u128 },
+    Refined { gen: u64, i: usize, part: Option<Arc<Part>>, lines: Vec<[f32; 3]>, lod: [mesh::Lod; 2], chunks: Vec<mesh::Chunk>, outward: bool, stats: Stats, edges: bool },
     Folder { gen: u64, files: Vec<PathBuf> },
     Topo { gen: u64, i: usize, topo: Arc<Topo> },
     Open(PathBuf),
     Slicers(Vec<Slicer>, bool),
     Icon(PathBuf, Vec<u8>),
+    Recent(Vec<(PathBuf, Option<recent::Shot>)>),
     Custom(PathBuf),
     /// Файл моделі змінила інша програма.
     Changed { gen: u64 },
@@ -118,17 +123,22 @@ enum Msg {
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 static GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Прочитана модель.
+struct Model { parts: Vec<Arc<Part>>, skipped: usize, print: Print }
+impl From<load::Loaded> for Model {
+    fn from(l: load::Loaded) -> Self { Model { parts: l.parts.into_iter().map(Arc::new).collect(), skipped: l.skipped, print: l.print } }
+}
 /// Сусідні моделі теки, прочитані наперед: стрілки перемикають миттєво.
-struct Ready { path: PathBuf, stamp: Stamp, parts: Vec<Arc<Part>>, skipped: usize }
+struct Ready { path: PathBuf, stamp: Stamp, model: Model }
 type Stamp = (Option<std::time::SystemTime>, u64);
 static READY: Mutex<Vec<Ready>> = Mutex::new(vec![]);
 fn stamp(p: &Path) -> Stamp { std::fs::metadata(p).map(|m| (m.modified().ok(), m.len())).unwrap_or_default() }
-fn take_ready(p: &Path) -> Option<(Vec<Arc<Part>>, usize)> {
+fn take_ready(p: &Path) -> Option<Model> {
     let now = stamp(p);
     let mut r = READY.lock().ok()?;
     let i = r.iter().position(|x| x.path == p)?;
     let x = r.remove(i);
-    (x.stamp == now).then_some((x.parts, x.skipped))
+    (x.stamp == now).then_some(x.model)
 }
 /// Читаємо лише невеликі файли, щоб не займати пам'ять на слабких комп'ютерах.
 fn prepare(files: &[PathBuf], cur: &Path, stale: impl Fn() -> bool) {
@@ -144,7 +154,7 @@ fn prepare(files: &[PathBuf], cur: &Path, stale: impl Fn() -> bool) {
         if now.1 > MAX_FILE || READY.lock().is_ok_and(|r| r.iter().any(|x| x.path == *p && x.stamp == now)) { continue; }
         let Ok(Ok(l)) = std::panic::catch_unwind(|| mesh::background(|| load::load(p))) else { continue };
         if stale() || l.parts.iter().map(Part::tris).sum::<usize>() > MAX_TRIS { continue; }
-        if let Ok(mut r) = READY.lock() { r.push(Ready { path: p.clone(), stamp: now, parts: l.parts.into_iter().map(Arc::new).collect(), skipped: l.skipped }); }
+        if let Ok(mut r) = READY.lock() { r.push(Ready { path: p.clone(), stamp: now, model: l.into() }); }
     }
 }
 
@@ -153,34 +163,60 @@ fn post(tx: &Sender<Msg>, m: Msg) {
     if let Some(c) = CTX.get() { c.request_repaint(); }
 }
 
-fn start(tx: &Sender<Msg>, path: PathBuf) {
+/// Скільки файлів читається одночасно. Гортання важких моделей інакше займало б усю пам'ять уже непотрібними.
+static LOADS: AtomicUsize = AtomicUsize::new(0);
+const MAX_LOADS: usize = 3;
+struct Turn;
+impl Turn {
+    /// Чекає на чергу; `None`, якщо модель уже не потрібна.
+    fn wait(stale: impl Fn() -> bool) -> Option<Turn> {
+        loop {
+            if stale() { return None; }
+            if LOADS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_LOADS).then_some(n + 1)).is_ok() { return Some(Turn); }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+}
+impl Drop for Turn { fn drop(&mut self) { LOADS.fetch_sub(1, Ordering::SeqCst); } }
+
+/// `note` - додати до останніх файлів: так, коли модель відкрила людина, а не стрілки.
+fn start(tx: &Sender<Msg>, path: PathBuf, note: bool) {
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let tx = tx.clone();
     // Великий стек: деякі формати мають дуже глибоку вкладеність.
     let _ = std::thread::Builder::new().stack_size(128 << 20).spawn(move || {
         let stale = || GEN.load(Ordering::SeqCst) != gen;
+        let Some(turn) = Turn::wait(stale) else { return };
         let t = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         let seen = stamp(&path);
         let res = match take_ready(&path) {
             Some(r) => Ok(r),
-            None => std::panic::catch_unwind(|| load::load(&path)).unwrap_or_else(|_| Err("Файл пошкоджений".into()))
-                .map(|l: Loaded| (l.parts.into_iter().map(Arc::new).collect::<Vec<_>>(), l.skipped)),
+            None => std::panic::catch_unwind(|| load::load(&path)).unwrap_or_else(|_| Err("Файл пошкоджений".into())).map(Model::from),
         };
+        drop(turn);
         if stale() { return; }
-        let parts = res.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+        let parts = res.as_ref().map(|r| r.parts.clone()).unwrap_or_default();
         post(&tx, Msg::Loaded { gen, path: path.clone(), res, ms: t.elapsed().as_millis() });
         let mut files: Vec<PathBuf> = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
             .map(|e| e.path()).filter(|p| formats::reader(&load::ext(p)).is_some() && p.is_file()).collect();
         files.sort_by_cached_key(|p| natural(&fname(p)));
         post(&tx, Msg::Folder { gen, files: files.clone() });
+        let note = note && !parts.is_empty() && !stale() && recent::remember(&path);
+        // Сітка для прев'ю - та сама, що вже на екрані: зайвої пам'яті не треба.
+        let mut done = vec![];
+        // Багато дрібних тіл разом теж важкі, тож спрощуємо їх відносно всієї сцени.
+        let scene = mesh::Scene::of(&parts);
         for (i, p) in parts.into_iter().enumerate() {
             if stale() { return; }
-            let a = mesh::background(|| mesh::analyze(&p));
-            let part = a.welded.map(|(pos, idx)| Arc::new(Part { name: p.name.clone(), color: p.color, hidden: p.hidden, pos, idx, ..Default::default() }));
+            let a = mesh::background(|| mesh::analyze_in(&p, scene));
+            let part = a.welded.map(|(pos, idx, vcol)| Arc::new(Part { name: p.name.clone(), color: p.color, hidden: p.hidden, pos, idx, vcol, uv: vec![], tex: None, base: p.base.clone(), role: p.role, plate: p.plate, slot: p.slot, mapped: p.mapped }));
+            if note { done.push(part.clone().unwrap_or_else(|| p.clone())); }
             drop(p);
             post(&tx, Msg::Refined { gen, i, part, lines: a.lines, lod: a.lod, chunks: a.chunks, outward: a.outward, stats: a.stats, edges: a.edges_known });
         }
+        if note && !stale() { let _ = std::panic::catch_unwind(|| recent::picture(&path, &done)); }
+        drop(done);
         prepare(&files, &path, stale);
         // Далі стежимо, чи не зберегла файл інша програма. Чекаємо, поки вона допише.
         let mut fresh = None;
@@ -222,8 +258,11 @@ fn pick_file(tx: &Sender<Msg>, dir: Option<PathBuf>) {
 
 // ---------- програма ----------
 
-struct Item { part: Arc<Part>, visible: bool, bounds: mesh::Bounds, tris: usize, stats: Option<Stats>, edges: bool }
-struct Doc { path: PathBuf, items: Vec<Item>, ms: u128, skipped: usize, lo: Vec3, hi: Vec3 }
+struct Item { part: Arc<Part>, visible: bool, bounds: mesh::Bounds, tris: usize, slots: u32, stats: Option<Stats>, edges: bool }
+struct Doc { path: PathBuf, items: Vec<Item>, ms: u128, skipped: usize, print: Print, /// Філаменти звичайних тіл, біт на номер.
+    used: u32, /// У проєкті є столи, але частина тіл лежить поза ними.
+    loose: bool, lo: Vec3, hi: Vec3, /// Низ усього, що намальовано, разом із прозорим: там лежить сітка.
+    floor: f32 }
 #[derive(Clone, Copy)]
 struct Section { axis: usize, t: f32, flip: bool }
 
@@ -232,7 +271,7 @@ struct Section { axis: usize, t: f32, flip: bool }
 struct Pick { part: usize, f: Feature }
 
 /// Що лишається на місці, коли та сама модель перечитується.
-struct Keep { path: PathBuf, cam: Camera, section: Option<Section>, y_up: bool, visible: Vec<bool>, size: f32, auto: bool }
+struct Keep { path: PathBuf, cam: Camera, section: Option<Section>, y_up: bool, visible: Vec<bool>, view: Show, size: f32, auto: bool }
 
 struct App {
     rx: Receiver<Msg>, tx: Sender<Msg>,
@@ -251,6 +290,7 @@ struct App {
     previews: Previews, previews_asked: bool, repaired: bool,
     upd: update::State, fresh: Option<update::Info>, auto: bool, others: (usize, Option<Instant>),
     win: Win, win_checked: bool,
+    view: Show, recent: Vec<(PathBuf, Option<egui::TextureHandle>)>, recent_view: recent::View,
 }
 
 impl App {
@@ -297,7 +337,14 @@ impl App {
             previews: Previews::Unknown, previews_asked: false, repaired: sys::repaired(),
             upd: update::State::Idle, fresh: None, auto: setting("updates") != "off", others: (0, None),
             win: Win::load(), win_checked: false,
+            view: Show::ALL, recent: vec![], recent_view: recent::View::load(),
         };
+        // Стартовий екран буде, лише коли програму відкрито без файлу.
+        if app.loading.is_none() && app.recent_view != recent::View::Off {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || post(&tx, Msg::Recent(recent::read())));
+        }
+        if news::pending() { app.menu = Menu::News; }
         app.style(&cc.egui_ctx);
         app.ren.lock().unwrap().set_quality(app.quality);
         find_apps(&app.tx, false);
@@ -331,18 +378,18 @@ impl App {
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.light() { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
     }
-    fn open(&mut self, ctx: &egui::Context, p: PathBuf) {
+    fn open(&mut self, ctx: &egui::Context, p: PathBuf, note: bool) {
         self.keep = None;
         self.loading = Some(fname(&p));
         self.current = Some(p.clone());
-        start(&self.tx, p);
+        start(&self.tx, p, note);
         ctx.request_repaint();
     }
     /// Перечитує ту саму модель, не збиваючи вигляду. `auto` - файл змінила інша програма.
     fn reload(&mut self, ctx: &egui::Context, auto: bool) {
         let Some(p) = self.current.clone() else { return };
-        let keep = self.doc.as_ref().filter(|d| d.path == p).map(|d| Keep { path: p.clone(), cam: self.cam, section: self.section, y_up: self.y_up, visible: d.items.iter().map(|i| i.visible).collect(), size: self.radius(), auto });
-        self.open(ctx, p);
+        let keep = self.doc.as_ref().filter(|d| d.path == p).map(|d| Keep { path: p.clone(), cam: self.cam, section: self.section, y_up: self.y_up, visible: d.items.iter().map(|i| i.visible).collect(), view: self.view, size: self.radius(), auto });
+        self.open(ctx, p, false);
         if keep.is_some() && auto { self.loading = None; }
         self.keep = keep;
     }
@@ -351,13 +398,18 @@ impl App {
         if n < 2 { return; }
         let at = self.files.iter().position(|f| Some(f) == self.current.as_ref()).unwrap_or(0) as isize;
         let p = self.files[(at + d).rem_euclid(n) as usize].clone();
-        self.open(ctx, p);
+        self.open(ctx, p, false);
     }
     fn messages(&mut self, ctx: &egui::Context, gl: &eframe::glow::Context) {
-        while let Ok(m) = self.rx.try_recv() {
+        // Сотні готових тіл не мають зупиняти вікно: решту заберемо в наступному кадрі.
+        let began = Instant::now();
+        loop {
+            if began.elapsed().as_millis() > 12 { ctx.request_repaint(); break; }
+            let Ok(m) = self.rx.try_recv() else { break };
             let now = GEN.load(Ordering::SeqCst);
             match m {
-                Msg::Open(p) => self.open(ctx, p),
+                Msg::Open(p) => self.open(ctx, p, true),
+                Msg::Recent(v) => self.recent = v.into_iter().map(|(p, s)| (p, s.map(|s| ctx.load_texture("recent", egui::ColorImage::from_rgba_unmultiplied(s.size, &s.px), egui::TextureOptions::LINEAR)))).collect(),
                 Msg::Slicers(list, asked) => {
                     self.scanning = false;
                     if asked {
@@ -402,18 +454,27 @@ impl App {
                     self.y_up = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - Shybka", fname(&path))));
                     self.current = Some(path.clone());
-                    let res = res.and_then(|(parts, skipped)| {
-                        self.ren.lock().unwrap().set(gl, &parts).map_err(|e| tf("Відеокарта не прийняла модель: {}", &[&e]))?;
-                        Ok((parts, skipped))
+                    if matches!(self.menu, Menu::Fils | Menu::Plates) { self.menu = Menu::None; }
+                    self.view = Show::ALL;
+                    self.recent = vec![];
+                    let res = res.and_then(|m| {
+                        self.ren.lock().unwrap().set(gl, &m.parts).map_err(|e| tf("Відеокарта не прийняла модель: {}", &[&e]))?;
+                        Ok(m)
                     });
                     match res {
-                        Ok((parts, skipped)) => {
+                        Ok(Model { parts, skipped, print }) => {
                             self.error = None;
-                            let mut items: Vec<Item> = parts.into_iter().map(|p| Item { visible: !p.hidden, bounds: mesh::bounds(&p), tris: p.solid().tris(), part: p, stats: None, edges: true }).collect();
-                            if items.iter().all(|i| !i.visible) { items.iter_mut().for_each(|i| i.visible = true); }
+                            let mut items: Vec<Item> = parts.into_iter().map(|p| Item { visible: !p.hidden || p.role != Role::Normal, bounds: mesh::bounds(&p), tris: p.solid().tris(), slots: slicebar::slots(&p), part: p, stats: None, edges: true }).collect();
+                            if items.iter().all(|i| !i.visible || i.part.role != Role::Normal) { items.iter_mut().for_each(|i| i.visible = true); }
                             if let Some(k) = keep.as_ref().filter(|k| k.visible.len() == items.len()) { for (i, v) in items.iter_mut().zip(&k.visible) { i.visible = *v; } }
-                            if let Some(k) = &keep { self.y_up = k.y_up; }
-                            self.doc = Some(Doc { path, items, ms, skipped, lo: Vec3::ZERO, hi: Vec3::ZERO });
+                            let loose = !print.plates.is_empty() && items.iter().any(|i| i.part.role == Role::Normal && i.part.plate == 0);
+                            if let Some(k) = &keep {
+                                self.y_up = k.y_up;
+                                self.view = k.view;
+                                if !(print.plates.iter().any(|p| p.0 == self.view.plate) || self.view.plate == slicebar::OFF && loose) { self.view.plate = 0; }
+                            }
+                            let used = items.iter().filter(|i| i.part.role == Role::Normal).fold(0, |s, i| s | i.slots);
+                            self.doc = Some(Doc { path, items, ms, skipped, print, used, loose, lo: Vec3::ZERO, hi: Vec3::ZERO, floor: 0.0 });
                             self.rebound();
                             (self.cam.yaw, self.cam.pitch) = camera::HOME;
                             self.anim = None;
@@ -450,15 +511,17 @@ impl App {
     /// Межі видимих тіл з урахуванням орієнтації.
     fn rebound(&mut self) {
         let m = self.model();
+        let view = self.view;
         let Some(d) = &mut self.doc else { return };
-        let any = d.items.iter().any(|i| i.visible);
+        let any = d.items.iter().any(|i| view.body(i));
         let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for i in d.items.iter().filter(|i| i.visible || !any) {
+        for i in d.items.iter().filter(|i| view.body(i) || !any && i.part.role == Role::Normal) {
             let (a, b) = (m.transform_point3(i.bounds.0), m.transform_point3(i.bounds.1));
             lo = lo.min(a).min(b);
             hi = hi.max(a).max(b);
         }
         (d.lo, d.hi) = (lo, hi);
+        d.floor = d.items.iter().filter(|i| view.faded(i)).map(|i| m.transform_point3(i.bounds.0).z.min(m.transform_point3(i.bounds.1).z)).fold(lo.z, f32::min);
     }
     fn radius(&self) -> f32 { self.doc.as_ref().map_or(100.0, |d| ((d.hi - d.lo).length() * 0.5).max(1e-3)) }
     fn go(&mut self, ctx: &egui::Context, to: Camera) {
@@ -492,7 +555,7 @@ impl App {
         let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(dir));
         let cut = self.cut();
         let keep = |p: Vec3| cut.is_none_or(|c| m.transform_point3(p).dot(c.truncate()) <= c.w);
-        let (i, (k, t)) = d.items.iter().enumerate().filter(|i| i.1.visible)
+        let (i, (k, t)) = d.items.iter().enumerate().filter(|i| self.view.body(i.1))
             .filter_map(|(n, i)| mesh::pick(i.part.solid(), lo, ld, keep).map(|h| (n, h))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
         Some((i, t, o + dir * k))
     }
@@ -613,11 +676,12 @@ impl App {
         let p = self.pal();
         let (lo, hi) = self.doc.as_ref().map_or((Vec3::ZERO, Vec3::ZERO), |d| (d.lo, d.hi));
         let mid = (lo + hi) * 0.5;
-        let floor = lo.z - rad * 0.002;
+        let floor = self.doc.as_ref().map_or(0.0, |d| d.floor) - rad * 0.002;
         let unit = 10f32.powf((self.cam.mm_per_px(h) * 24.0).log10().ceil());
-        let any = self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| i.visible));
+        let any = self.doc.as_ref().is_some_and(|d| d.items.iter().any(|i| self.view.body(i)));
         // Знизу тінь лягала б поверх моделі й затемнювала її, а лінії сітки вдвічі прозоріші.
         let below = if self.cam.ortho { self.cam.back().z < 0.0 } else { self.cam.eye().z < floor };
+        let each = |f: &dyn Fn(&Item) -> bool| self.doc.as_ref().map_or(vec![], |d| d.items.iter().map(f).collect::<Vec<_>>());
         let frame = Frame {
             clear: false, model: self.model(), view: self.cam.view(), proj: self.cam.proj(self.aspect, rad), ortho: self.cam.ortho, mode: self.mode, gray: self.gray, cut: self.cut(),
             bg: rgb(p.bg), edge: if self.light() { [0.12, 0.12, 0.12] } else { [0.03, 0.03, 0.03] }, minor: rgb(p.grid), major: rgb(p.major), cap: if self.light() { [0.60, 0.60, 0.59] } else { [0.46, 0.46, 0.455] },
@@ -627,18 +691,18 @@ impl App {
                 (glam::vec4(mid.x, mid.y, floor, s.x.max(s.y) * 0.62 + rad * 0.12), s.z)
             }),
             // Поки аналіз триває, вважаємо тіло замкненим; дрібні щілини заливці не заважають.
-            solid: self.doc.as_ref().map_or(vec![], |d| d.items.iter().map(|i| i.stats.is_none_or(|s| s.open_edges * 50 <= i.tris)).collect()),
+            solid: each(&|i| i.stats.is_none_or(|s| s.open_edges * 50 <= i.tris) && !self.view.partial(i)),
             ball: mid.extend(rad),
             marks: self.marks.clone(),
-            visible: self.doc.as_ref().map_or(vec![], |d| d.items.iter().map(|i| i.visible).collect()),
+            visible: each(&|i| self.view.body(i)), ghost: each(&|i| self.view.ghost(i)), partial: each(&|i| self.view.partial(i)), faded: each(&|i| self.view.faded(i)), paint: self.view.paint, hide: self.view.hide,
         };
         let px = ctx.pixels_per_point();
         self.frame = Some((frame.clone(), (((rect.width() * px) as i32).max(1), ((rect.height() * px) as i32).max(1))));
         let (ren, again) = (self.ren.clone(), ctx.clone());
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
             let v = info.viewport_in_pixels();
-            let rough = ren.lock().unwrap().show(painter.gl(), &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
-            if rough { again.request_repaint_after(std::time::Duration::from_millis(160)); }
+            let again_in = ren.lock().unwrap().show(painter.gl(), &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
+            if let Some(ms) = again_in { again.request_repaint_after(std::time::Duration::from_millis(ms)); }
         })) });
         self.overlay(ui, rect);
     }
@@ -663,7 +727,7 @@ impl App {
         };
         if let Some(h) = &self.hover { mark(&h.f, Stroke::new(2.5_f32, YELLOW.gamma_multiply(0.75))); }
         for s in &self.sel { mark(&s.f, Stroke::new(3.5_f32, YELLOW)); }
-        let fmt = |v: f64, u: Unit| match u { Unit::Mm => tf("{} мм", &[&num(v as f32)]), Unit::Mm2 => if v >= 1000.0 { tf("{} см²", &[&num(v as f32 / 100.0)]) } else { tf("{} мм²", &[&num(v as f32)]) }, Unit::Deg => format!("{}°", num(v as f32)) };
+        let fmt = |v: f64, u: Unit| match u { Unit::Mm => len(v as f32), Unit::Mm2 => if v >= 1000.0 || inch() { area(v as f32) } else { tf("{} мм²", &[&num(v as f32)]) }, Unit::Deg => format!("{}°", num(v as f32)) };
         let bubble = |anchor: Pos2, title: String, head: String, rest: Vec<String>, strong: bool| {
             let bold = FontFamily::Name("b".into());
             let mut g = vec![pa.layout_no_wrap(title, FontId::proportional(11.5), p.dim)];
@@ -683,7 +747,7 @@ impl App {
             let head = if i.is_empty() { String::new() } else { i.remove(0) };
             if strong { if let Some(it) = self.doc.as_ref().and_then(|d| d.items.get(pk.part)) {
                 let s = (world.transform_point3(it.bounds.1) - world.transform_point3(it.bounds.0)).abs();
-                i.push(tf("Усе тіло {} × {} × {} мм", &[&num(s.x), &num(s.y), &num(s.z)]));
+                i.push(tf("Усе тіло {}", &[&format!("{} × {} × {}", bare(s.x), bare(s.y), len(s.z))]));
             } }
             bubble(at(pk.f.at), tr(pk.f.name).into(), head, i, strong);
         };
@@ -699,7 +763,7 @@ impl App {
                 anchor = x.lerp(y, 0.5);
                 if r.unit == Unit::Mm {
                     let d = world.transform_vector3((v - u).as_vec3()).abs();
-                    if [d.x, d.y, d.z].iter().filter(|c| **c > r.value as f32 * 1e-3).count() > 1 { rest.push(format!("X {}  Y {}  Z {}", num(d.x), num(d.y), num(d.z))); }
+                    if [d.x, d.y, d.z].iter().filter(|c| **c > r.value as f32 * 1e-3).count() > 1 { rest.push(format!("X {}  Y {}  Z {}", bare(d.x), bare(d.y), bare(d.z))); }
                 }
             }
             bubble(anchor, tr(r.what).into(), fmt(r.value, r.unit), rest, true);
@@ -711,9 +775,10 @@ impl App {
         let p = self.pal();
         egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(5))
     }
-    fn btn(&self, ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> bool {
+    fn btn(&self, ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> bool { self.wide_btn(ui, 32.0, icon, on, tip) }
+    fn wide_btn(&self, ui: &mut egui::Ui, w: f32, icon: Icon, on: bool, tip: &str) -> bool {
         let p = self.pal();
-        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
         if on || resp.hovered() { ui.painter().rect_filled(r, 5.0, if on { YELLOW } else { p.hover }); }
         let (ink, acc) = if on { (ON_YELLOW, ON_YELLOW) } else { (p.icon, p.accent) };
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), icon, ink, acc);
@@ -730,26 +795,31 @@ impl App {
         });
     }
 
-    /// Перемикач між моделями теки: вгорі по центру.
+    /// Назва моделі та перемикач між моделями теки: вгорі по центру, між крайніми картками.
     fn switcher(&mut self, ctx: &egui::Context) {
-        if self.files.len() < 2 { return; }
+        let many = self.files.len() > 1;
+        if !many && self.doc.is_none() { return; }
         let p = self.pal();
-        egui::Area::new("switch".into()).anchor(Align2::CENTER_TOP, vec2(0.0, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+        // З моделлю верхній ряд рівно такої ширини, як нижній.
+        let (x, w) = if self.doc.is_some() { let (x, w) = self.span(ctx); (x + SIDE + 8.0, w - 2.0 * (SIDE + 8.0)) } else { ((ctx.content_rect().width() * 0.5).round() - 122.0, 296.0) };
+        egui::Area::new("switch".into()).fixed_pos(pos2(x, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if self.btn(ui, Icon::Prev, false, tr("Попередня модель у теці (←)")) { self.step(ctx, -1); }
+            if many && self.btn(ui, Icon::Prev, false, tr("Попередня модель у теці (←)")) { self.step(ctx, -1); }
             let at = self.files.iter().position(|f| Some(f) == self.current.as_ref()).map_or(0, |i| i + 1);
             let name = self.current.as_deref().map(fname).unwrap_or_default();
             // Ширина стала, щоб стрілки не стрибали з-під курсора.
-            let (r, resp) = ui.allocate_exact_size(vec2(212.0, 30.0), Sense::hover());
-            let count = ui.painter().layout_no_wrap(format!("{at} / {}", self.files.len()), FontId::proportional(12.0), p.dim);
+            let wide = w - 12.0 - if many { 72.0 } else { 0.0 };
+            let (r, resp) = ui.allocate_exact_size(vec2(wide, 30.0), Sense::hover());
+            let count = ui.painter().layout_no_wrap(if many { format!("{at} / {}", self.files.len()) } else { String::new() }, FontId::proportional(12.0), p.dim);
             let g = egui::WidgetText::from(RichText::new(&name).family(FontFamily::Name("b".into())).color(p.text))
-                .into_galley(ui, Some(egui::TextWrapMode::Truncate), 200.0 - count.size().x, egui::TextStyle::Body);
-            let x = r.center().x - (g.size().x + 10.0 + count.size().x) * 0.5;
+                .into_galley(ui, Some(egui::TextWrapMode::Truncate), wide - 12.0 - count.size().x, egui::TextStyle::Body);
+            let gap = if many { 10.0 } else { 0.0 };
+            let x = r.center().x - (g.size().x + gap + count.size().x) * 0.5;
             let w = g.size().x;
             ui.painter().galley(pos2(x, r.center().y - g.size().y * 0.5), g, p.text);
-            ui.painter().galley(pos2(x + w + 10.0, r.center().y - count.size().y * 0.5), count, p.dim);
+            ui.painter().galley(pos2(x + w + gap, r.center().y - count.size().y * 0.5), count, p.dim);
             resp.on_hover_text(name);
-            if self.btn(ui, Icon::Next, false, tr("Наступна модель у теці (→)")) { self.step(ctx, 1); }
+            if many && self.btn(ui, Icon::Next, false, tr("Наступна модель у теці (→)")) { self.step(ctx, 1); }
         })));
     }
 
@@ -757,8 +827,11 @@ impl App {
         let p = self.pal();
         let card = self.card().inner_margin(Margin::symmetric(10, 8));
         let (gray, light) = (self.gray, self.light());
-        let Some(d) = &mut self.doc else { return };
-        let (mut toggled, mut only, mut open) = (None, None, self.panel);
+        // Модель на час малювання виймаємо, щоб поруч користуватися рештою програми.
+        let Some(mut d) = self.doc.take() else { return };
+        let (mut toggled, mut only, mut open, mut units) = (None, None, self.panel, None);
+        let view = self.view;
+        let rows: Vec<usize> = (0..d.items.len()).filter(|i| view.listed(&d.items[*i])).collect();
         let avail = ctx.content_rect().height();
         egui::Area::new("browser".into()).anchor(Align2::LEFT_TOP, vec2(10.0, 60.0)).show(ctx, |ui| card.show(ui, |ui| {
             ui.set_width(INFO);
@@ -773,43 +846,48 @@ impl App {
             if resp.on_hover_text(d.path.to_string_lossy()).clicked() { open = !open; }
             if !open { return; }
             ui.separator();
-            if d.items.len() > 1 {
-                egui::ScrollArea::vertical().max_height((avail - 450.0).max(80.0)).auto_shrink([false, true]).show_rows(ui, 24.0, d.items.len(), |ui, rows| {
-                    for i in rows {
+            if rows.len() > 1 {
+                egui::ScrollArea::vertical().max_height((avail - 484.0).max(80.0)).min_scrolled_height((avail - 484.0).max(80.0)).auto_shrink([false, true]).show_rows(ui, 24.0, rows.len(), |ui, range| {
+                    for i in rows[range].iter().copied() {
                         let it = &d.items[i];
+                        // Тіло схованого філамента теж не видно.
+                        let seen = view.body(it) || view.ghost(it);
                         let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
                         if row.hovered() { ui.painter().rect_filled(r, 4.0, p.hover); }
-                        let ink = if it.visible { p.icon } else { p.dim.gamma_multiply(0.7) };
-                        let col = it.part.color.filter(|_| !gray).map_or(p.icon, |c| { let c = load::shown(c); Color32::from_rgb(c[0], c[1], c[2]) });
-                        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), vec2(16.0, 16.0)), if it.visible { Icon::Shown } else { Icon::Hidden }, ink, col);
-                        if it.visible && !light && !gray && it.part.color.is_some_and(load::is_dark) {
+                        let ink = if seen { p.icon } else { p.dim.gamma_multiply(0.7) };
+                        let col = match it.part.role { Role::Normal => it.part.color.filter(|_| !gray).map_or(p.icon, |c| { let c = load::shown(c); Color32::from_rgb(c[0], c[1], c[2]) }), r => { let c = r.color(); c3(c[0], c[1], c[2]) } };
+                        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), vec2(16.0, 16.0)), if seen { Icon::Shown } else { Icon::Hidden }, ink, col);
+                        if seen && !light && !gray && it.part.role == Role::Normal && it.part.color.is_some_and(load::is_dark) {
                             let r = Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), vec2(11.5, 11.5));
                             ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, p.dim.gamma_multiply(0.8)), egui::StrokeKind::Inside);
                         }
-                        let g = egui::WidgetText::from(RichText::new(msg(&it.part.name)).color(if it.visible { p.text } else { p.dim }))
+                        let g = egui::WidgetText::from(RichText::new(msg(&it.part.name)).color(if seen { p.text } else { p.dim }))
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), r.width() - 32.0, egui::TextStyle::Body);
                         ui.painter().galley(pos2(r.left() + 27.0, r.center().y - g.size().y * 0.5), g, p.text);
-                        let row = row.on_hover_text(tr("Клацніть, щоб сховати або показати.\nПодвійне клацання - лише це тіло."));
+                        let tip = tr("Клацніть, щоб сховати або показати.\nПодвійне клацання - лише це тіло.");
+                        let row = row.on_hover_text(match Role::HELPERS.iter().find(|h| h.0 == it.part.role) { Some(h) => format!("{}\n{tip}", tr(h.1)), None => tip.into() });
                         if row.double_clicked() { only = Some(i) } else if row.clicked() { toggled = Some(i) }
                     }
                 });
                 ui.separator();
             }
+            units = self.segments(ui, "units", vec2(INFO, 26.0), &[tr("мм"), tr("дюйми")], inch() as usize);
+            ui.add_space(3.0);
             let mut row = |k: &'static str, v: String, col: Color32| { ui.horizontal(|ui| {
                 ui.label(RichText::new(tr(k)).size(12.5).color(p.dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(v).size(12.5).color(col)));
             }); };
             let s = d.hi - d.lo;
-            let vis = || d.items.iter().filter(|i| i.visible);
-            row("Ширина X", tf("{} мм", &[&num(s.x)]), p.text);
-            row("Глибина Y", tf("{} мм", &[&num(s.y)]), p.text);
-            row("Висота Z", tf("{} мм", &[&num(s.z)]), p.text);
+            let vis = || d.items.iter().filter(|i| view.body(i));
+            row("Ширина X", len(s.x), p.text);
+            row("Глибина Y", len(s.y), p.text);
+            row("Висота Z", len(s.z), p.text);
             if vis().all(|i| i.stats.is_some()) {
                 let open: usize = vis().map(|i| i.stats.unwrap().open_edges).sum();
                 if open == 0 && vis().all(|i| i.edges) {
-                    row("Об'єм", tf("{} см³", &[&num(vis().map(|i| i.stats.unwrap().volume).sum::<f64>() as f32 / 1000.0)]), p.text);
+                    row("Об'єм", volume(vis().map(|i| i.stats.unwrap().volume).sum::<f64>() as f32), p.text);
                 }
-                row("Площа", tf("{} см²", &[&num(vis().map(|i| i.stats.unwrap().area).sum::<f64>() as f32 / 100.0)]), p.text);
+                row("Площа", area(vis().map(|i| i.stats.unwrap().area).sum::<f64>() as f32), p.text);
                 if open > 0 { row("Відкриті ребра", group(open), p.warn); }
             }
             if d.skipped > 0 { row("Пропущено граней", group(d.skipped), p.warn); }
@@ -817,11 +895,18 @@ impl App {
             row("Відкрито за", if d.ms < 1000 { tf("{} мс", &[&d.ms]) } else { tf("{} с", &[&point(format!("{:.1}", d.ms as f32 / 1000.0))]) }, p.dim);
         }));
         self.panel = open;
+        if let Some(n) = units { INCH.store(n == 1, Ordering::Relaxed); save_setting("units", if n == 1 { "in" } else { "mm" }); }
         if let Some(i) = only {
             // Решта вже схована - повертаємо все.
-            let was = d.items.iter().enumerate().all(|(k, it)| k == i || !it.visible);
-            d.items.iter_mut().enumerate().for_each(|(k, it)| it.visible = was || k == i);
-        } else if let Some(i) = toggled { d.items[i].visible ^= true; }
+            let was = rows.iter().all(|k| *k == i || !d.items[*k].visible);
+            for k in rows { d.items[k].visible = was || k == i; }
+        }
+        if let Some(i) = toggled.filter(|_| only.is_none()) {
+            let it = &mut d.items[i];
+            // Клацання по тілу схованого філамента показує його знову.
+            if it.visible && !view.body(it) && !view.ghost(it) { self.view.hide &= !(it.slots | slicebar::bit(it.part.slot)); } else { it.visible ^= true; }
+        }
+        self.doc = Some(d);
         if only.is_some() || toggled.is_some() { self.rebound(); }
     }
 
@@ -840,7 +925,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut s.t, 0.0..=1.0).show_value(false));
                 let d = self.doc.as_ref().unwrap();
                 let at = (d.hi[s.axis] - d.lo[s.axis]) * s.t;
-                ui.add_sized(vec2(72.0, 24.0), egui::Label::new(tf("{} мм", &[&num(at)])));
+                ui.add_sized(vec2(72.0, 24.0), egui::Label::new(len(at)));
                 if ui.add(egui::Button::new(RichText::new(tr("Інший бік")).color(p.text)).fill(p.hover)).clicked() { s.flip ^= true; }
                 self.section = Some(s);
             })));
@@ -851,14 +936,20 @@ impl App {
                     else if self.sel.is_empty() { "Клацніть грань, ребро, отвір або кут. З Shift - довільна точка" } else { "Тепер другий елемент. Esc - почати спочатку" }));
             }));
         }
-        egui::Area::new("bottom".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+        let x = self.span(ctx).0;
+        egui::Area::new("bottom".into()).pivot(Align2::LEFT_BOTTOM).fixed_pos(pos2(x, ctx.content_rect().bottom() - 12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            // Чотири, п'ять, чотири: панель симетрична відносно центра.
             self.group(ui, tr("Інструменти"), |s, ui| {
                 if s.btn(ui, Icon::Fit, false, tr("Показати все (F)")) { let t = s.fitted(s.cam.yaw, s.cam.pitch); s.go(ctx, t); }
                 if s.btn(ui, Icon::Full, s.full, tr("На весь екран (F11)")) { s.toggle_full(ctx); }
                 if s.btn(ui, Icon::Section, s.section.is_some(), tr("Розріз (X)")) { s.toggle_section(); }
                 if s.btn(ui, Icon::Measure, s.measuring, tr("Лінійка: грані, ребра, отвори (M)")) { s.measuring = !s.measuring; s.clear_marks(); }
+            });
+            ui.separator();
+            self.group(ui, tr("Вигляд"), |s, ui| {
+                for (m, i, t) in [(Mode::Edges, Icon::Edges, "Грані й ребра"), (Mode::Faces, Icon::Faces, "Лише грані"), (Mode::Wire, Icon::Wire, "Сітка трикутників"), (Mode::Xray, Icon::Xray, "Напівпрозоро")] {
+                    if s.btn(ui, i, s.mode == m, &tf("{} (E - наступний вигляд)", &[&tr(t)])) { s.mode = m; }
+                }
             });
             ui.separator();
             self.group(ui, tr("Сцена"), |s, ui| {
@@ -881,13 +972,8 @@ impl App {
                     s.style(ctx);
                 }
             });
-            ui.separator();
-            self.group(ui, tr("Вигляд"), |s, ui| {
-                for (m, i, t) in [(Mode::Edges, Icon::Edges, "Грані й ребра"), (Mode::Faces, Icon::Faces, "Лише грані"), (Mode::Wire, Icon::Wire, "Сітка трикутників"), (Mode::Xray, Icon::Xray, "Напівпрозоро")] {
-                    if s.btn(ui, i, s.mode == m, &tf("{} (E - наступний вигляд)", &[&tr(t)])) { s.mode = m; }
-                }
-            });
         })));
+        self.slicer_bar(ctx);
     }
 
     /// Куб видів: грань, ребро або кут повертають камеру, перетягування обертає модель.
@@ -993,10 +1079,13 @@ impl App {
     fn apps_bar(&mut self, ctx: &egui::Context) {
         let Some(ext) = self.doc.as_ref().map(|d| load::ext(&d.path)) else { return };
         let p = self.pal();
-        let bar = egui::Area::new("apps".into()).anchor(Align2::CENTER_TOP, vec2(self.wings().1, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+        let (x, w) = self.span(ctx);
+        let fav = self.favorite();
+        let bar = egui::Area::new("apps".into()).fixed_pos(pos2(x + w - SIDE, 10.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if self.btn(ui, Icon::Slice, self.menu == Menu::Apps, tr("Відкрити у слайсері або іншій програмі")) { self.toggle(Menu::Apps); }
-            if let Some(i) = self.favorite() { if self.fav_btn(ui, i, &ext) { self.open_in(i); } }
+            // Сама кнопка займає всю картку: краї ряду однакові.
+            if self.wide_btn(ui, if fav.is_some() { 32.0 } else { 66.0 }, Icon::Slice, self.menu == Menu::Apps, tr("Відкрити у слайсері або іншій програмі")) { self.toggle(Menu::Apps); }
+            if let Some(i) = fav { if self.fav_btn(ui, i, &ext) { self.open_in(i); } }
         }))).response.rect;
         let fit: Vec<usize> = (0..self.apps.len()).filter(|i| self.apps[*i].reads(&ext)).collect();
         let (shown, hidden): (Vec<usize>, Vec<usize>) = fit.into_iter().partition(|i| !self.hidden.contains(&self.apps[*i].exe));
@@ -1057,7 +1146,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, if self.scanning { tr("Шукаю…") } else { tr("Немає програм для цього формату") }, FontId::proportional(13.0), p.dim);
             }
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).max(110.0)).show(ui, |ui| for &i in &shown { app(ui, i, false, &mut act); });
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).max(110.0)).min_scrolled_height((ctx.content_rect().height() - 330.0).max(110.0)).show(ui, |ui| for &i in &shown { app(ui, i, false, &mut act); });
             ui.add_sized(vec2(W, 9.0), egui::Separator::default().horizontal());
             if tool(ui, Icon::Plus, tr("Додати програму…")) { act = Some(Act::Add); }
             if tool(ui, Icon::Rescan, if self.scanning { tr("Шукаю…") } else { tr("Пошукати слайсери ще раз") }) { act = Some(Act::Scan); }
@@ -1110,12 +1199,6 @@ impl App {
         }
         resp.on_hover_text(if ok { tf("Відкрити в {} (P)", &[&a.name]) } else { tf("{} не відкриває такі файли", &[&a.name]) }).clicked()
     }
-    /// Зсуви лівої та правої груп кнопок від центра. З улюбленою програмою вони однакової ширини.
-    fn wings(&self) -> (f32, f32) {
-        let fav = self.favorite().is_some();
-// Картка з двома кнопками 78, з однією 44, перемикач 296, проміжки 8: разом рівно стільки, як нижня панель.
-        match (self.files.len() > 1, self.doc.is_some()) { (true, true) => (195.0, if fav { 195.0 } else { 178.0 }), (true, false) => (178.0, 0.0), (false, true) => (if fav { 43.0 } else { 26.0 }, 43.0), _ => (0.0, 0.0) }
-    }
     fn toast(&mut self, ctx: &egui::Context) {
         let Some((text, bad, at)) = &self.toast else { return };
         let left = std::time::Duration::from_millis(if *bad { 6000 } else { 2500 }).saturating_sub(at.elapsed());
@@ -1142,7 +1225,8 @@ impl App {
         }
         if self.doc.is_some() { return; }
         egui::Area::new("empty".into()).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| card.show(ui, |ui| {
-            ui.set_width(330.0);
+            let start = self.error.is_none();
+            ui.set_width(if start { TILE * 3.0 + 16.0 } else { 330.0 });
             ui.vertical_centered(|ui| {
                 match &self.error {
                     Some((f, e)) => { ui.label(bold(tf("Не вдалося відкрити {}", &[&short(f)]), 15.0)); ui.add_space(4.0); ui.label(RichText::new(msg(e)).color(p.warn)); }
@@ -1151,6 +1235,7 @@ impl App {
                 ui.add_space(14.0);
                 let b = egui::Button::new(bold(tr("Відкрити файл").into(), 13.5).color(ON_YELLOW)).fill(YELLOW).corner_radius(6.0).min_size(vec2(150.0, 34.0));
                 if ui.add(b).clicked() { self.dialog(); }
+                if start { self.recents(ui); }
                 ui.add_space(12.0);
                 ui.label(RichText::new(concat!("Shybka ", env!("CARGO_PKG_VERSION"), "  ·  by gato")).size(11.5).color(p.dim));
             });
@@ -1158,6 +1243,8 @@ impl App {
     }
 }
 
+/// Ширина плитки останнього файлу.
+const TILE: f32 = 148.0;
 /// Ширина вмісту панелі інформації: стала, довгі назви вкорочуються.
 const INFO: f32 = 190.0;
 /// Довгу назву скорочуємо посередині: початок і розширення лишаються.
@@ -1165,6 +1252,19 @@ fn short(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     if c.len() <= 36 { return s.into(); }
     c[..20].iter().chain(&['…']).chain(&c[c.len() - 14..]).collect()
+}
+static INCH: AtomicBool = AtomicBool::new(false);
+/// Розміри в дюймах: лише показ, сама модель завжди в міліметрах.
+fn inch() -> bool { INCH.load(Ordering::Relaxed) }
+/// Довжина з міліметрів без назви одиниці.
+fn bare(mm: f32) -> String { if inch() { fine(mm / 25.4) } else { num(mm) } }
+fn len(mm: f32) -> String { if inch() { format!("{} in", bare(mm)) } else { tf("{} мм", &[&num(mm)]) } }
+fn area(mm2: f32) -> String { if inch() { format!("{} in²", fine(mm2 / 645.16)) } else { tf("{} см²", &[&num(mm2 / 100.0)]) } }
+fn volume(mm3: f32) -> String { if inch() { format!("{} in³", fine(mm3 / 16_387.064)) } else { tf("{} см³", &[&num(mm3 / 1000.0)]) } }
+/// Дюйм великий, тож знаків після коми більше.
+fn fine(v: f32) -> String {
+    if v >= 1000.0 { return num(v); }
+    point(if v >= 100.0 { format!("{v:.2}") } else if v >= 0.01 || v < 5e-6 { format!("{v:.3}") } else { format!("{v:.5}") })
 }
 fn num(v: f32) -> String {
     if v >= 10_000.0 { return group(v.round() as usize); }
@@ -1183,7 +1283,7 @@ fn group(n: usize) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(gl) = frame.gl().cloned() { self.messages(ctx, &gl); self.take_shot(ctx, &gl); }
-        if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) { self.open(ctx, p); }
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) { self.open(ctx, p, true); }
         self.keys(ctx);
         self.watch_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.scene(ui));
@@ -1197,6 +1297,7 @@ impl eframe::App for App {
         self.toast(ctx);
         if low || self.section.is_some() { self.bottom(ctx); }
         self.center(ctx);
+        self.news(ctx);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { save_setting("window", &self.win.text()); }
 }
@@ -1204,6 +1305,11 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inches() {
+        assert_eq!((fine(1.0), fine(0.005), fine(0.0)), ("1,000".into(), "0,00500".into(), "0,000".into()));
+        assert_eq!((fine(250.0), fine(1500.0)), ("250,00".into(), "1500,0".into()));
+    }
     #[test]
     fn window_size_survives() {
         let w = Win { size: vec2(1400.0, 900.0), max: true };
@@ -1223,7 +1329,8 @@ fn main() {
     // Читаємо файл ще до появи вікна: обидва процеси йдуть паралельно.
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let name = arg.as_deref().map(fname);
-    if let Some(p) = arg { start(&tx, p); }
+    INCH.store(setting("units") == "in", Ordering::Relaxed);
+    if let Some(p) = arg { start(&tx, p, true); }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 };
     let win = Win::load();
     let opt = eframe::NativeOptions {

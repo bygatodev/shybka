@@ -29,7 +29,7 @@ unsafe extern "C" fn take(ctx: *mut c_void, name: *const c_char, m: *const f32, 
         pos, idx,
         uv: if tex.is_some() { std::slice::from_raw_parts(uv, nv * 2).chunks_exact(2).map(|c| [c[0], c[1]]).collect() } else { vec![] },
         tex,
-        vcol: if vcol.is_null() { vec![] } else { std::slice::from_raw_parts(vcol, nv * 4).chunks_exact(4).map(|c| [to8(c[0]), to8(c[1]), to8(c[2]), 255]).collect() }, base: None });
+        vcol: if vcol.is_null() { vec![] } else { std::slice::from_raw_parts(vcol, nv * 4).chunks_exact(4).map(|c| [to8(c[0]), to8(c[1]), to8(c[2]), 255]).collect() }, ..Default::default() });
 }
 
 unsafe extern "C" fn take_tex(ctx: *mut c_void, id: i32, path: *const c_char, data: *const u8, len: usize, w: u32, h: u32) {

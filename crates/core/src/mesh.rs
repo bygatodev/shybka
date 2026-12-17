@@ -20,59 +20,96 @@ pub struct Stats {
 }
 
 pub struct Analysis {
-    /// Зшита версія: у 5-6 разів менше вершин, тож відеокарті легше. Порожня, якщо кольори по вершинах.
-    pub welded: Option<(Vec<[f32; 3]>, Vec<u32>)>,
+    /// Зшита версія (координати, номери, кольори): у 5-6 разів менше вершин, тож відеокарті легше. Порожня для текстур.
+    pub welded: Option<(Vec<[f32; 3]>, Vec<u32>, Vec<[u8; 4]>)>,
     pub lines: Vec<[f32; 3]>,
     /// None - модель завелика, ребра не шукали.
     pub stats: Stats,
     pub edges_known: bool,
-    /// Спрощені сітки на тих самих вершинах, детальна й груба: для руху на слабкій відеокарті.
-    pub lod: [Vec<u32>; 2],
+    /// Спрощені сітки, детальна й груба: для руху на слабкій відеокарті.
+    pub lod: [Lod; 2],
     /// Шматки важкої сітки: ті, що поза кадром, можна не малювати.
     pub chunks: Vec<Chunk>,
     /// Замкнене тіло з гранями назовні: задній бік можна не малювати.
     pub outward: bool,
 }
 
+/// Спрощена сітка. Без власних вершин вона користується вершинами повної.
+#[derive(Default)]
+pub struct Lod { pub idx: Vec<u32>, pub pos: Vec<[f32; 3]>, pub vcol: Vec<[u8; 4]> }
+
 /// Сусідні трикутники, що лежать у списку підряд.
 #[derive(Clone, Copy)]
 pub struct Chunk { pub from: u32, pub n: u32, pub bounds: Bounds }
 
 /// Однакові координати -> один індекс. Власна таблиця, бо HashMap тут утричі повільніший.
-pub(crate) fn weld(p: &Part) -> (Vec<[f32; 3]>, Vec<u32>) {
+pub(crate) fn weld(p: &Part) -> (Vec<[f32; 3]>, Vec<u32>) { let (pos, idx, _) = weld_by::<false>(p); (pos, idx) }
+/// З `COLOR` зливаються лише вершини одного кольору.
+fn weld_by<const COLOR: bool>(p: &Part) -> (Vec<[f32; 3]>, Vec<u32>, Vec<[u8; 4]>) {
     let n = p.pos.len();
     let cap = (n * 2).next_power_of_two().max(16);
     let mask = cap - 1;
     let mut table = vec![u32::MAX; cap];
     let mut out: Vec<[f32; 3]> = Vec::with_capacity(n / 4);
-    let remap: Vec<u32> = p.pos.iter().map(|v| {
+    let mut ink: Vec<[u8; 4]> = vec![];
+    let remap: Vec<u32> = p.pos.iter().enumerate().map(|(n, v)| {
         let v = v.map(|c| c + 0.0); // -0.0 -> 0.0
         let b = v.map(|c| c.to_bits() as u64);
         let mut h = (b[0] ^ (b[1] << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h = (h ^ (h >> 32) ^ b[2]).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let c = if COLOR { p.vcol[n] } else { [0; 4] };
+        if COLOR { h = (h ^ (h >> 32) ^ u32::from_le_bytes(c) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
         let mut i = (h ^ (h >> 32)) as usize & mask;
         loop {
             let t = table[i];
             if t == u32::MAX {
                 table[i] = out.len() as u32;
                 out.push(v);
+                if COLOR { ink.push(c); }
                 return out.len() as u32 - 1;
             }
-            if out[t as usize] == v { return t; }
+            if out[t as usize] == v && (!COLOR || ink[t as usize] == c) { return t; }
             i = (i + 1) & mask;
         }
     }).collect();
     drop(table);
     let idx = if p.idx.is_empty() { remap } else { p.idx.par_iter().map(|i| remap[*i as usize]).collect() };
-    (out, idx)
+    (out, idx, ink)
 }
 
-pub fn analyze(p: &Part) -> Analysis {
-    // Розфарбоване тіло малюється як є, а рахується за початковою сіткою.
-    if let Some(b) = &p.base { return measure(b, false); }
-    measure(p, p.vcol.is_empty() && p.tex.is_none())
+/// Уся сцена: найбільший розмір і чи важка вона загалом.
+#[derive(Clone, Copy)]
+pub struct Scene { span: f32, heavy: bool }
+impl Scene {
+    pub fn of<P: std::borrow::Borrow<Part>>(parts: &[P]) -> Scene {
+        let (lo, hi) = parts.iter().map(|p| bounds(p.borrow())).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        Scene { span: (hi - lo).max_element(), heavy: parts.iter().map(|p| p.borrow().tris()).sum::<usize>() >= HEAVY }
+    }
+    /// На скільки клітинок ділити саме це тіло, щоб клітинка була однакова для всієї сцени.
+    fn cells(&self, pos: &[[f32; 3]], all: f32) -> f32 {
+        let (lo, hi) = extent(pos);
+        (all * (hi - lo).max_element() / self.span.max(1e-9)).clamp(6.0, all)
+    }
+    fn worth(&self, tris: usize) -> bool { tris >= HEAVY || self.heavy && tris >= LIGHT }
 }
-fn measure(p: &Part, welded_ok: bool) -> Analysis {
+pub fn analyze(p: &Part) -> Analysis { analyze_in(p, Scene::of(&[p])) }
+pub fn analyze_in(p: &Part, scene: Scene) -> Analysis {
+    // Розфарбоване тіло рахується за початковою сіткою, а малюється своєю.
+    let mut a = measure(p.solid(), p.vcol.is_empty() && p.tex.is_none(), scene);
+    let worth = scene.worth(p.tris());
+    if p.vcol.is_empty() || p.tex.is_some() || !(worth || p.idx.is_empty()) { return a; }
+    let (pos, mut idx, vcol) = weld_by::<true>(p);
+    if p.tris() >= HEAVY { (idx, a.chunks) = chunk(&pos, &idx); }
+    if worth {
+        // Окремі вершини кожного трикутника означають, що колір у нього один.
+        let flat = p.idx.is_empty();
+        let (x, y) = rayon::join(|| simplify_colored(&pos, &idx, &vcol, flat, scene.cells(&pos, 420.0)), || simplify_colored(&pos, &idx, &vcol, flat, scene.cells(&pos, 240.0)));
+        a.lod = [x, y];
+    }
+    a.welded = Some((pos, idx, vcol));
+    a
+}
+fn measure(p: &Part, welded_ok: bool, scene: Scene) -> Analysis {
     let origin = p.pos.first().map_or(Vec3::ZERO, |v| Vec3::from(*v)).as_dvec3();
     let (area, volume) = (0..p.tris()).into_par_iter().with_min_len(16384).map(|t| {
         let [a, b, c] = p.tri(t).map(|v| v.as_dvec3() - origin);
@@ -103,8 +140,9 @@ fn measure(p: &Part, welded_ok: bool) -> Analysis {
             *s += 1;
         } }
         // Після заповнення кожен початок зсунувся до кінця свого списку.
+        let folds = Folds::new(&pos, &idx);
         let scan = |from: usize, to: usize, e: &mut [(u32, u32)], base: usize| {
-            let (mut lines, mut open_edges) = (vec![], 0);
+            let (mut lines, mut open_edges, mut doubt) = (vec![], 0, vec![]);
             for a in from..to {
                 let s = if a == 0 { 0 } else { start[a - 1] as usize } - base;
                 let l = &mut e[s..start[a] as usize - base];
@@ -119,11 +157,14 @@ fn measure(p: &Part, welded_ok: bool) -> Analysis {
                         // Кут між гранями понад 30 градусів; вироджені грані не рахуємо.
                         a.dot(b) < 0.866 && a != Vec3::ZERO && b != Vec3::ZERO
                     };
-                    if j - i != 2 || sharp() { lines.push(pos[a]); lines.push(pos[l[i].0 as usize]); }
+                    if j - i != 2 { lines.push(pos[a]); lines.push(pos[l[i].0 as usize]); } else if sharp() {
+                        let (e, t) = ((a as u32, l[i].0), [l[i].1, l[i + 1].1]);
+                        if folds.plain(e, t) { lines.push(pos[a]); lines.push(pos[e.1 as usize]); } else { doubt.push((e, t)); }
+                    }
                     i = j;
                 }
             }
-            (lines, open_edges)
+            (lines, open_edges, doubt)
         };
         // Кожному потоку - свій діапазон вершин і свій шматок списку.
         let step = pos.len().div_ceil(rayon::current_num_threads() * 4).max(4096);
@@ -135,20 +176,86 @@ fn measure(p: &Part, welded_ok: bool) -> Analysis {
             jobs.push((from, to, a, base));
             (rest, base) = (b, end);
         }
-        for (l, o) in jobs.into_par_iter().map(|(a, b, e, base)| scan(a, b, e, base)).collect::<Vec<_>>() { lines.extend(l); stats.open_edges += o; }
+        let mut doubt = vec![];
+        for (l, o, d) in jobs.into_par_iter().map(|(a, b, e, base)| scan(a, b, e, base)).collect::<Vec<_>>() { lines.extend(l); stats.open_edges += o; doubt.extend(d); }
+        if !doubt.is_empty() {
+            // Сусідів рахуємо, лише коли є що перевіряти. Списки `e` вже впорядковані.
+            let mut adj = vec![u32::MAX; idx.len()];
+            let mut link = |a: u32, b: u32, t: u32, m: u32| {
+                let v = &idx[t as usize * 3..t as usize * 3 + 3];
+                if let Some(k) = (0..3).find(|k| { let (x, y) = (v[*k], v[(*k + 1) % 3]); (x.min(y), x.max(y)) == (a, b) }) { adj[t as usize * 3 + k] = m; }
+            };
+            let mut s = 0;
+            for a in 0..pos.len() {
+                let l = &e[s..start[a] as usize];
+                s = start[a] as usize;
+                for g in l.chunk_by(|x, y| x.0 == y.0) { if let [x, y] = g { link(a as u32, x.0, x.1, y.1); link(a as u32, x.0, y.1, x.1); } }
+            }
+            let real: Vec<(u32, u32)> = doubt.into_par_iter().filter(|(e, t)| folds.real(*e, *t, &adj)).map(|d| d.0).collect();
+            lines.extend(real.iter().flat_map(|(a, b)| [pos[*a as usize], pos[*b as usize]]));
+        }
     }
-    let (mut lod, mut chunks) = ([vec![], vec![]], vec![]);
-    if welded_ok && tris >= HEAVY {
-        (idx, chunks) = chunk(&pos, &idx);
-        let (a, b) = rayon::join(|| simplify(&pos, &idx, 420.0), || simplify(&pos, &idx, 240.0));
-        lod = [a, b];
+    let (mut lod, mut chunks) = (<[Lod; 2]>::default(), vec![]);
+    if welded_ok && tris >= HEAVY { (idx, chunks) = chunk(&pos, &idx); }
+    if welded_ok && scene.worth(tris) {
+        let (a, b) = rayon::join(|| simplify(&pos, &idx, scene.cells(&pos, 420.0)), || simplify(&pos, &idx, scene.cells(&pos, 240.0)));
+        lod = [a, b].map(|idx| Lod { idx, ..Default::default() });
     }
     let outward = edges_known && stats.open_edges == 0 && volume > 0.0;
-    Analysis { lod, chunks, outward, welded: welded_ok.then_some((pos, idx)), lines, stats, edges_known }
+    Analysis { lod, chunks, outward, welded: welded_ok.then_some((pos, idx, vec![])), lines, stats, edges_known }
+}
+
+/// Чи справді злам між двома трикутниками, чи лише шум сітки. Після вирізання в слайсері стінка буває з трикутників
+/// завширшки в мікрони, і їхні нормалі випадкові: тоді порівнюємо середні нормалі трохи ширших смуг по обидва боки.
+pub(crate) struct Folds<'a> { pub pos: &'a [[f32; 3]], pub idx: &'a [u32], size: f64 }
+impl<'a> Folds<'a> {
+    pub fn new(pos: &'a [[f32; 3]], idx: &'a [u32]) -> Self { let (lo, hi) = extent(pos); Folds { pos, idx, size: (hi - lo).max_element() as f64 } }
+    fn p(&self, i: u32) -> glam::DVec3 { Vec3::from(self.pos[i as usize]).as_dvec3() }
+    fn tri(&self, t: u32) -> [u32; 3] { let t = t as usize * 3; [self.idx[t], self.idx[t + 1], self.idx[t + 2]] }
+    /// Подвоєна площа, помножена на нормаль.
+    fn n(&self, t: u32) -> glam::DVec3 { let [a, b, c] = self.tri(t).map(|i| self.p(i)); (b - a).cross(c - a) }
+    /// Злам помітний і без перевірки сусідів: обидва трикутники відходять від ребра досить далеко.
+    pub fn plain(&self, e: (u32, u32), t: [u32; 2]) -> bool {
+        let len = self.p(e.0).distance(self.p(e.1)).max(1e-30);
+        let [m, n] = t.map(|t| self.n(t));
+        let cos = m.normalize_or_zero().dot(n.normalize_or_zero());
+        let thin = m.length().min(n.length()) / len;
+        // Крутому зламу віримо, якщо хоч один трикутник широкий: у шумній стінці вузькі обидва.
+        if cos < 0.5 && m.length().max(n.length()) / len > self.size * 5e-3 && thin > self.size * 1e-6 { return true; }
+        thin * (1.0 - cos * cos).max(0.0).sqrt() > self.size * 5e-4 || cos < -0.5 && thin > self.size * 5e-4
+    }
+    /// `adj` - сусід за кожною стороною трикутника або `u32::MAX`.
+    pub fn real(&self, e: (u32, u32), t: [u32; 2], adj: &[u32]) -> bool {
+        let (o, d) = (self.p(e.0), (self.p(e.1) - self.p(e.0)).normalize_or_zero());
+        let far = |t: u32| self.tri(t).iter().map(|i| { let v = self.p(*i) - o; (v - d * v.dot(d)).length() }).fold(0.0, f64::max);
+        let side = |from: u32, not: u32| {
+            let (mut seen, mut i, mut sum) = (vec![from], 0, glam::DVec3::ZERO);
+            while i < seen.len() {
+                let t = seen[i];
+                i += 1;
+                sum += self.n(t);
+                if far(t) > self.size * 2e-3 || seen.len() > 48 { continue; }
+                let v = self.tri(t);
+                for k in 0..3 {
+                    let m = adj[t as usize * 3 + k];
+                    // Йдемо лише впоперек ребра: інакше смуга перелізла б на торець або на інший бік.
+                    if m == u32::MAX || m == not || seen.contains(&m) || (self.p(v[(k + 1) % 3]) - self.p(v[k])).normalize_or_zero().dot(d).abs() < 0.9 { continue; }
+                    // Через справжній злам не переходимо.
+                    let e = (v[k], v[(k + 1) % 3]);
+                    if self.n(t).normalize_or_zero().dot(self.n(m).normalize_or_zero()) < 0.866 && self.plain(e, [t, m]) { continue; }
+                    seen.push(m);
+                }
+            }
+            sum.normalize_or_zero()
+        };
+        side(t[0], t[1]).dot(side(t[1], t[0])) < 0.866
+    }
 }
 
 /// Від скількох трикутників модель варто ділити й спрощувати.
 const HEAVY: usize = 150_000;
+/// У важкій сцені спрощуємо й дрібні тіла, але не зовсім прості.
+const LIGHT: usize = 300;
 
 /// Переставляє трикутники так, щоб сусіди в просторі були сусідами і в списку.
 fn chunk(pos: &[[f32; 3]], idx: &[u32]) -> (Vec<u32>, Vec<Chunk>) {
@@ -183,12 +290,11 @@ fn extent(pos: &[[f32; 3]]) -> Bounds {
         .reduce(|| (Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
-/// Швидке спрощення: вершини однієї клітинки простору зливаються в ту, що найближча до їх середини.
-/// Порожній результат означає, що спрощувати майже нічого.
-fn simplify(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
+/// Вершини однієї клітинки простору зливаються в ту, що найближча до їх середини.
+fn cluster(pos: &[[f32; 3]], cells: f32) -> Vec<u32> {
     let (lo, hi) = extent(pos);
     let k = cells / (hi - lo).max_element().max(1e-9);
-    let mut ids: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(200_000);
+    let mut ids: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(pos.len().min(200_000));
     let mut sum: Vec<(Vec3, f32)> = vec![];
     // Сусідні вершини часто в одній клітинці: останню пам'ятаємо, щоб не шукати.
     let mut last = (u32::MAX, 0);
@@ -211,15 +317,39 @@ fn simplify(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
         if d < b.0 { *b = (d, i as u32); }
     }
     map.par_iter_mut().for_each(|c| *c = best[*c as usize].1);
-    let mut t: Vec<[u32; 3]> = idx.par_chunks_exact(3).filter_map(|t| {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|i| map[i as usize]);
-        // Найменший індекс першим: однакові трикутники стануть поруч.
-        (a != b && b != c && a != c).then(|| if a < b && a < c { [a, b, c] } else if b < c { [b, c, a] } else { [c, a, b] })
-    }).collect();
+    map
+}
+/// Трикутник після злиття вершин, найменший номер першим: однакові трикутники стануть поруч.
+fn merged(map: &[u32], t: &[u32]) -> Option<[u32; 3]> {
+    let [a, b, c] = [t[0], t[1], t[2]].map(|i| map[i as usize]);
+    (a != b && b != c && a != c).then(|| if a < b && a < c { [a, b, c] } else if b < c { [b, c, a] } else { [c, a, b] })
+}
+/// Швидке спрощення. Порожній результат означає, що спрощувати майже нічого.
+fn simplify(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
+    let map = cluster(pos, cells);
+    let mut t: Vec<[u32; 3]> = idx.par_chunks_exact(3).filter_map(|t| merged(&map, t)).collect();
     t.par_sort_unstable();
     t.dedup();
     if t.len() * 10 > idx.len() / 3 * 7 { return vec![]; }
     t.into_flattened()
+}
+/// Те саме для розфарбованих: місце вершини спільне, тож між кольорами немає щілин, а колір у кожного трикутника свій.
+fn simplify_colored(pos: &[[f32; 3]], idx: &[u32], vcol: &[[u8; 4]], flat: bool, cells: f32) -> Lod {
+    let map = cluster(pos, cells);
+    let mut t: Vec<([u32; 3], [u8; 4])> = idx.par_chunks_exact(3).filter_map(|t| Some((merged(&map, t)?, if flat { vcol[t[0] as usize] } else { [0; 4] }))).collect();
+    t.par_sort_unstable();
+    t.dedup_by_key(|t| t.0);
+    if t.len() * 10 > idx.len() / 3 * 7 { return Lod::default(); }
+    let mut out = Lod::default();
+    let mut ids: std::collections::HashMap<(u32, [u8; 4]), u32> = std::collections::HashMap::with_capacity(t.len() / 2);
+    for (t, c) in t { for i in t {
+        out.idx.push(*ids.entry((i, c)).or_insert_with(|| {
+            out.pos.push(pos[i as usize]);
+            out.vcol.push(if flat { c } else { vcol[i as usize] });
+            out.pos.len() as u32 - 1
+        }));
+    } }
+    out
 }
 
 /// Окремі потоки для фонової роботи: зі зниженим пріоритетом, щоб вікно не завмирало на слабкому процесорі.
@@ -274,7 +404,7 @@ mod tests {
     fn chunks_cover_everything() {
         let p = wave(1000);
         let a = analyze(&p);
-        let (pos, idx) = a.welded.unwrap();
+        let (pos, idx, _) = a.welded.unwrap();
         assert_eq!(idx.len(), p.idx.len());
         let mut next = 0;
         for c in &a.chunks {
@@ -287,11 +417,62 @@ mod tests {
         }
         assert_eq!(next as usize, idx.len());
         // Спрощені сітки: легші за повну, груба легша за детальну.
-        assert!(!a.lod[0].is_empty() && a.lod[0].len() < idx.len() && a.lod[1].len() < a.lod[0].len());
+        assert!(!a.lod[0].idx.is_empty() && a.lod[0].idx.len() < idx.len() && a.lod[1].idx.len() < a.lod[0].idx.len());
     }
     #[test]
     fn light_models_stay_whole() {
         let a = analyze(&wave(100));
-        assert!(a.chunks.is_empty() && a.lod.iter().all(|l| l.is_empty()));
+        assert!(a.chunks.is_empty() && a.lod.iter().all(|l| l.idx.is_empty()));
+    }
+    #[test]
+    fn colors_survive_simplification() {
+        let p = wave(700);
+        let tint = |t: usize| if p.tri(t)[0].x < 350.0 { [200, 0, 0] } else { [0, 0, 200] };
+        let col: Vec<[u8; 3]> = (0..p.tris()).map(tint).collect();
+        let reds = col.iter().filter(|c| c[0] > 0).count() as f32 / col.len() as f32;
+        let c = crate::load::colorize(p.clone(), col);
+        let a = analyze(&c);
+        let (pos, idx, vcol) = a.welded.unwrap();
+        assert!(idx.len() == p.idx.len() && pos.len() == vcol.len() && pos.len() < p.pos.len() + 2000);
+        for l in &a.lod {
+            assert!(!l.idx.is_empty() && l.pos.len() == l.vcol.len() && l.idx.iter().all(|i| (*i as usize) < l.pos.len()));
+            assert!(l.idx.chunks_exact(3).all(|t| l.vcol[t[0] as usize] == l.vcol[t[1] as usize] && l.vcol[t[0] as usize] == l.vcol[t[2] as usize]));
+            let r = l.idx.chunks_exact(3).filter(|t| l.vcol[t[0] as usize][0] > 0).count() as f32 / (l.idx.len() / 3) as f32;
+            assert!((r - reds).abs() < 0.02, "{r} {reds}");
+        }
+    }
+    #[test]
+    fn many_small_bodies_are_simplified() {
+        let one = wave(40);
+        let scene = Scene { span: 400.0, heavy: true };
+        let a = analyze_in(&one, scene);
+        assert!(a.chunks.is_empty() && !a.lod[1].idx.is_empty() && a.lod[1].idx.len() * 2 < one.idx.len());
+        assert!(analyze_in(&wave(10), scene).lod[1].idx.is_empty());
+    }
+    /// Циліндр із дуже вузьких смуг, радіус яких тремтить на мікрони, як після вирізання в слайсері.
+    pub(crate) fn noisy_tube(n: u32, noise: f32, sliver: bool) -> Part {
+        let at = |i: u32| { let a = std::f32::consts::TAU * (i as f32 + if sliver && i % 7 == 3 { 0.93 } else { 0.0 }) / n as f32; let r = 2.0 + noise * ((i * 7919 % 13) as f32 / 6.0 - 1.0); (r * a.cos(), r * a.sin()) };
+        let mut pos: Vec<[f32; 3]> = (0..n).flat_map(|i| { let (x, y) = at(i); [[x, y, 0.0], [x, y, 2.0]] }).collect();
+        pos.extend([[0.0; 3], [0.0, 0.0, 2.0]]);
+        let idx = (0..n).flat_map(|i| { let (a, b) = (i * 2, (i + 1) % n * 2); [a, b, b + 1, a, b + 1, a + 1, b, a, n * 2, a + 1, b + 1, n * 2 + 1] }).collect();
+        Part { pos, idx, ..Default::default() }
+    }
+    #[test]
+    fn noise_is_not_an_edge() {
+        // Лишаються тільки два кола: верхнє й нижнє.
+        for n in [24, 1300] { let a = analyze(&noisy_tube(n, 0.0, false)); assert_eq!((a.lines.len(), a.stats.open_edges), (n as usize * 4, 0)); }
+        let a = analyze(&noisy_tube(1300, 0.0008, true));
+        assert_eq!((a.lines.len(), a.stats.open_edges), (1300 * 4, 0));
+        assert!(a.lines.chunks(2).all(|l| l[0][2] == l[1][2]));
+    }
+    #[test]
+    fn thin_steps_keep_edges() {
+        // Сходинки по 0,2 мм на деталі 200 мм - справжні ребра.
+        let prof: Vec<[f32; 2]> = (0..20).flat_map(|i| [[i as f32 * 10.0, i as f32 * 0.2], [i as f32 * 10.0 + 10.0, i as f32 * 0.2]]).collect();
+        let pos = prof.iter().flat_map(|p| [[p[0], 0.0, p[1]], [p[0], 50.0, p[1]]]).collect();
+        let idx = (0..prof.len() as u32 - 1).flat_map(|i| { let a = i * 2; [a, a + 2, a + 3, a, a + 3, a + 1] }).collect();
+        let a = analyze(&Part { pos, idx, ..Default::default() });
+        // 38 зламів між сходинками й край.
+        assert_eq!(a.lines.chunks(2).filter(|l| l[0][0] == l[1][0] && l[0][2] == l[1][2]).count(), 40);
     }
 }

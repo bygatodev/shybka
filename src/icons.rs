@@ -3,7 +3,7 @@ use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon { Open, Fit, Full, Edges, Faces, Wire, Xray, Section, Measure, Prev, Next, Shown, Hidden, Persp, Ortho, Grid, Up, Dark, Night, Light, Color, Gray, Slice, Plus, Rescan, Eye, EyeOff, Save, Shot, Gear, Copy, Star, StarOff, Clear }
+pub enum Icon { Open, Fit, Full, Edges, Faces, Wire, Xray, Section, Measure, Prev, Next, Shown, Hidden, Persp, Ortho, Grid, Up, Dark, Night, Light, Color, Gray, Slice, Plus, Rescan, Eye, EyeOff, Save, Shot, Gear, Copy, Star, StarOff, Clear, Paint, Spool, Bed, Parts, Tiles, List }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, ink: Color32, acc: Color32) {
     let k = r.width() / 24.0;
@@ -57,6 +57,36 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, ink: Color32, acc: Color32) {
             for i in 0..9 { if i % 2 == 0 { let (x, y) = (4.0 + (i % 3) as f32 * 5.4, 4.0 + (i / 3) as f32 * 5.4); fill(&[(x, y), (x + 5.4, y), (x + 5.4, y + 5.4), (x, y + 5.4)], acc); } }
             line(&[(3.2, 3.2), (21.0, 3.2), (21.0, 21.0), (3.2, 21.0), (3.2, 3.2)], st);
         }
+        Icon::Paint => {
+            // Пензель навскіс, на кінці фарба.
+            line(&[(20.5, 3.5), (11.0, 13.0)], Stroke::new(w * 2.0, ink));
+            p.circle_filled(at(8.0, 16.0), 4.3 * k, acc);
+            fill(&[(3.0, 21.0), (4.4, 13.6), (10.4, 19.6)], acc);
+        }
+        Icon::Spool => {
+            // Котушка: дві щоки, між ними намотка.
+            fill(&[(7.5, 6.5), (16.5, 6.5), (16.5, 17.5), (7.5, 17.5)], acc);
+            for x in [5.5, 18.5] { line(&[(x, 3.0), (x, 21.0)], Stroke::new(w * 1.5, ink)); }
+            for y in [10.2, 13.8] { line(&[(7.5, y), (16.5, y)], Stroke::new(w * 0.7, ink)); }
+        }
+        Icon::Bed => {
+            // Стіл у перспективі, на ньому деталь.
+            line(&[(6.5, 12.5), (17.5, 12.5), (21.5, 20.5), (2.5, 20.5), (6.5, 12.5)], st);
+            fill(&[(8.5, 4.0), (15.5, 4.0), (15.5, 16.0), (8.5, 16.0)], acc);
+        }
+        Icon::Parts => {
+            // Деталь і вирізаний з неї кут.
+            line(&[(13.0, 4.0), (4.0, 4.0), (4.0, 20.0), (20.0, 20.0), (20.0, 11.0), (13.0, 11.0), (13.0, 4.0)], st);
+            fill(&[(15.5, 2.5), (21.5, 2.5), (21.5, 8.5), (15.5, 8.5)], acc);
+        }
+        Icon::Tiles => for i in 0..4 {
+            let (x, y) = (3.5 + (i % 2) as f32 * 9.5, 3.5 + (i / 2) as f32 * 9.5);
+            fill(&[(x, y), (x + 7.5, y), (x + 7.5, y + 7.5), (x, y + 7.5)], if i == 0 { acc } else { ink });
+        },
+        Icon::List => for y in [5.5, 12.0, 18.5] {
+            p.circle_filled(at(4.5, y), 1.8 * k, acc);
+            line(&[(9.0, y), (21.0, y)], st);
+        },
         Icon::Copy => {
             line(&[(8.0, 8.0), (20.0, 8.0), (20.0, 20.5), (8.0, 20.5), (8.0, 8.0)], st);
             line(&[(4.0, 15.5), (4.0, 3.5), (16.0, 3.5)], sa);

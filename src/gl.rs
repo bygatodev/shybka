@@ -1,18 +1,21 @@
 //! Малювання. На диску й у пам'яті відеокарти лише координати: нормаль кожної грані рахує шейдер.
 use std::collections::HashMap;
 use std::time::Instant;
-use shybka_core::mesh::Chunk;
-use shybka_core::load::{is_dark, shown, Part, Texture, DEFAULT_COLOR};
+use std::sync::Arc;
+use shybka_core::mesh::{Chunk, Lod};
+use shybka_core::load::{is_dark, shown, Part, Role, Texture, DEFAULT_COLOR};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 
 const VS: &str = r#"in vec3 p; in vec4 c; in vec2 t;
-uniform mat4 model, view, proj; out vec3 w, v; out vec3 col; out vec2 uv;
-void main(){ uv=t; vec4 a=model*vec4(p,1); w=a.xyz; vec4 b=view*a; v=b.xyz; col=c.rgb; gl_Position=proj*b; }"#;
-const FS: &str = r#"in vec3 w, v; in vec3 col; in vec2 uv; out vec4 o; uniform sampler2D tex; uniform bool textured;
+uniform mat4 model, view, proj; out vec3 w, v; out vec3 col; out vec2 uv; out float slot;
+void main(){ uv=t; slot=c.a*255.; vec4 a=model*vec4(p,1); w=a.xyz; vec4 b=view*a; v=b.xyz; col=c.rgb; gl_Position=proj*b; }"#;
+const FS: &str = r#"in vec3 w, v; in vec3 col; in vec2 uv; in float slot; out vec4 o; uniform sampler2D tex; uniform bool textured, masked, rest; uniform int hide;
 uniform vec4 color, cut; uniform vec3 up; uniform bool vc, sect, flatc, ortho;
 void main(){
   if(sect && dot(w,cut.xyz)>cut.w) discard;
+  // Філамент розфарбованої деталі: спершу малюємо видимі, а з rest - лише сховані, майже прозорими.
+  if(masked){ int n=int(slot+.5); bool h=n>0 && n<=32 && ((hide>>(n-1))&1)==1; if(h!=rest) discard; }
   if(flatc){ o=color; return; }
   vec3 n=normalize(cross(dFdx(v),dFdy(v)));
   if(any(isnan(n))) n=vec3(0,0,1);
@@ -49,6 +52,9 @@ void main(){ float s=0.,t=0.;
   o=vec4(s/t); }"#;
 const SHADOW_FS: &str = r#"in vec2 q; out vec4 o; uniform sampler2D tex; uniform vec4 at;
 void main(){ float a=texture(tex,(q-at.xy)/at.w*.5+.5).r*.62; if(a<.004) discard; o=vec4(0,0,0,a); }"#;
+/// Перехід від полегшеного кадру до повного.
+const FADE_FS: &str = "in vec2 u; out vec4 o; uniform sampler2D tex; uniform float a; void main(){ o=vec4(texture(tex,u).rgb,a); }";
+const FADE_MS: f32 = 180.0;
 const SH_SIZE: i32 = 512;
 /// Ребра на чорних деталях.
 const LIGHT_EDGE: [f32; 3] = [0.43, 0.43, 0.44];
@@ -75,6 +81,14 @@ pub struct Frame {
     /// Центр тіні, її низ і півширина; висота моделі.
     pub shadow: Option<(Vec4, f32)>,
     pub visible: Vec<bool>,
+    /// Службові частини, які треба показати напівпрозорими.
+    pub ghost: Vec<bool>,
+    /// Фарба й сховані філаменти (біт на номер).
+    pub paint: bool, pub hide: u32,
+    /// Тіла, з яких через схований філамент видно лише частину.
+    pub partial: Vec<bool>,
+    /// Тіла зі схованим філаментом, цілком або частково: схована частина лишається майже прозорою.
+    pub faded: Vec<bool>,
     /// Замкнені тіла: лише їхній зріз можна залити.
     pub solid: Vec<bool>,
     /// Центр і радіус моделі.
@@ -83,7 +97,8 @@ pub struct Frame {
 }
 
 struct Buf { vao: glow::VertexArray, vbo: Vec<glow::Buffer>, n: i32, indexed: bool }
-struct GpuPart { body: Buf, lod: [Option<Buf>; 2], chunks: Vec<Chunk>, outward: bool, bounds: (Vec3, Vec3), lines: Option<Buf>, color: [f32; 3], dark: bool, vc: bool, tex: Option<glow::Texture> }
+struct GpuPart { body: Buf, lod: [Option<Buf>; 2], chunks: Vec<Chunk>, outward: bool, bounds: (Vec3, Vec3), lines: Option<Buf>, color: [f32; 3], dark: [bool; 2], vc: bool, mapped: bool, role: Role, /// Черга на спільній поверхні: більше число лежить нижче.
+    under: f32, tex: Option<glow::Texture> }
 
 impl GpuPart {
     /// Сітка потрібної грубості: 0 - повна, 1 - детальна спрощена, 2 - груба.
@@ -93,42 +108,50 @@ impl GpuPart {
 /// Програма шейдера з адресами параметрів: шукати їх за назвою щокадру дорого.
 struct Prog { id: glow::Program, loc: HashMap<String, glow::UniformLocation> }
 
-pub struct Renderer { mesh: Prog, grid: Prog, empty: glow::VertexArray, parts: Vec<GpuPart>,
+pub struct Renderer { mesh: Prog, grid: Prog, empty: glow::VertexArray, parts: Vec<GpuPart>, textures: Vec<glow::Texture>, fade: Prog,
     cap: Prog, sh_make: Prog, sh_blur: Prog, sh_draw: Prog, sh: [(glow::Texture, glow::Framebuffer); 2], sh_key: Option<(Mat4, Vec<bool>)>,
     marks: (u64, Vec<(Buf, f32)>),
     /// Повна якість і полегшений кадр для руху.
-    targets: [Option<Target>; 2], shown: usize, last: Option<Frame>, drawn: Instant,
+    targets: [Option<Target>; 2], shown: usize, last: Option<Frame>, drawn: Instant, fading: bool, /// Скільки малюється повний кадр, мс.
+    full: f32,
     tier: usize, slow: u32, calm: u32, patience: u32, stats: bool, es: bool,
     /// 0 - продуктивність, 1 - баланс, 2 - якість.
     quality: u8,
     /// Назва відеокарти.
     pub card: String }
 /// Згладжений буфер сцени та його готова копія.
-struct Target { size: (i32, i32), samples: i32, ms: glow::Framebuffer, out: glow::Framebuffer, rb: [glow::Renderbuffer; 3] }
+struct Target { size: (i32, i32), samples: i32, ms: glow::Framebuffer, out: glow::Framebuffer, rb: [glow::Renderbuffer; 2], tex: glow::Texture }
 /// Сходинки якості під час руху: згладжування, частка роздільності, грубість сітки. Перша - повна якість.
 /// Спершу віддаємо те, чого не видно; груба сітка й великі пікселі - лише коли інакше рух смикається.
 const TIERS: [(i32, f32, usize); 6] = [(4, 1.0, 0), (2, 1.0, 0), (2, 1.0, 1), (2, 0.75, 1), (0, 0.66, 2), (0, 0.5, 2)];
 
+unsafe fn drop_target(gl: &glow::Context, t: &Target) {
+    gl.delete_framebuffer(t.ms);
+    gl.delete_framebuffer(t.out);
+    for r in t.rb { gl.delete_renderbuffer(r); }
+    gl.delete_texture(t.tex);
+}
 unsafe fn target(gl: &glow::Context, slot: &mut Option<Target>, size: (i32, i32), samples: i32) -> bool {
     let samples = samples.min(gl.get_parameter_i32(glow::MAX_SAMPLES));
     if slot.as_ref().is_some_and(|t| t.size == size && t.samples == samples) { return true; }
-    if let Some(t) = slot.take() {
-        gl.delete_framebuffer(t.ms);
-        gl.delete_framebuffer(t.out);
-        for r in t.rb { gl.delete_renderbuffer(r); }
-    }
-    let (Ok(ms), Ok(out), Ok(a), Ok(b), Ok(c)) = (gl.create_framebuffer(), gl.create_framebuffer(), gl.create_renderbuffer(), gl.create_renderbuffer(), gl.create_renderbuffer()) else { return false };
-    for (r, k, fmt) in [(a, samples, glow::RGBA8), (b, samples, glow::DEPTH24_STENCIL8), (c, 0, glow::RGBA8)] {
+    if let Some(t) = slot.take() { drop_target(gl, &t); }
+    let (Ok(ms), Ok(out), Ok(a), Ok(b), Ok(c)) = (gl.create_framebuffer(), gl.create_framebuffer(), gl.create_renderbuffer(), gl.create_renderbuffer(), gl.create_texture()) else { return false };
+    for (r, k, fmt) in [(a, samples, glow::RGBA8), (b, samples, glow::DEPTH24_STENCIL8)] {
         gl.bind_renderbuffer(glow::RENDERBUFFER, Some(r));
         gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, k, fmt, size.0, size.1);
     }
     gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(c));
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0, size.1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+    for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] { gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32); }
+    gl.bind_texture(glow::TEXTURE_2D, None);
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ms));
     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(a));
     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(b));
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out));
-    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(c));
-    *slot = Some(Target { size, samples, ms, out, rb: [a, b, c] });
+    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(c), 0);
+    *slot = Some(Target { size, samples, ms, out, rb: [a, b], tex: c });
     true
 }
 
@@ -241,6 +264,9 @@ unsafe fn draw(gl: &glow::Context, b: &Buf, kind: u32) {
     if b.indexed { gl.draw_elements(kind, b.n, glow::UNSIGNED_INT, 0) } else { gl.draw_arrays(kind, 0, b.n) }
 }
 
+/// Кольори для показу; номер філамента лишається.
+fn tint(v: &[[u8; 4]]) -> Vec<[u8; 4]> { v.iter().map(|c| { let s = shown([c[0], c[1], c[2]]); [s[0], s[1], s[2], c[3]] }).collect() }
+
 impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
@@ -261,7 +287,7 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, old);
             gl.bind_texture(glow::TEXTURE_2D, None);
             Ok(Renderer {
-                mesh: program(gl, VS, FS)?, grid: program(gl, GRID_VS, GRID_FS)?, empty: gl.create_vertex_array()?, parts: vec![],
+                mesh: program(gl, VS, FS)?, grid: program(gl, GRID_VS, GRID_FS)?, empty: gl.create_vertex_array()?, parts: vec![], textures: vec![], fade: program(gl, BLUR_VS, FADE_FS)?, fading: false, full: 0.0,
                 cap: program(gl, CAP_VS, CAP_FS)?, sh_make: program(gl, SH_VS, SH_FS)?, sh_blur: program(gl, BLUR_VS, BLUR_FS)?, sh_draw: program(gl, GRID_VS, SHADOW_FS)?, sh, sh_key: None,
                 marks: (0, vec![]), targets: [None, None], shown: 0, last: None, drawn: Instant::now(), tier: 0, slow: 0, calm: 0, patience: 15,
                 es: gl.version().is_embedded, stats: std::env::var_os("SHYBKA_STATS").is_some(), quality: 1,
@@ -272,36 +298,56 @@ impl Renderer {
     pub fn clear(&mut self, gl: &glow::Context) {
         self.sh_key = None;
         self.last = None;
-        for p in self.parts.drain(..) { unsafe { if let Some(t) = p.tex { gl.delete_texture(t); } free(gl, p.body); for b in p.lod.into_iter().chain([p.lines]).flatten() { free(gl, b) } } }
+        for p in self.parts.drain(..) { unsafe { free(gl, p.body); for b in p.lod.into_iter().chain([p.lines]).flatten() { free(gl, b) } } }
+        for t in self.textures.drain(..) { unsafe { gl.delete_texture(t); } }
     }
     pub fn set(&mut self, gl: &glow::Context, parts: &[std::sync::Arc<Part>]) -> Result<(), String> {
         self.clear(gl);
         self.tier = 0;
         self.patience = 15;
+        // Спільна картинка кількох частин іде на відеокарту один раз.
+        let mut known: HashMap<*const Texture, glow::Texture> = HashMap::new();
         for p in parts {
-            let vcol: Vec<[u8; 4]> = p.vcol.iter().map(|c| { let s = shown([c[0], c[1], c[2]]); [s[0], s[1], s[2], 255] }).collect();
-            let body = unsafe { buffer(gl, &p.pos, &p.idx, &vcol, &p.uv)? };
+            let body = unsafe { buffer(gl, &p.pos, &p.idx, &tint(&p.vcol), &p.uv)? };
             let color = shown(p.color.unwrap_or(DEFAULT_COLOR)).map(|c| c as f32 / 255.0);
             // Розфарбована деталь темна, якщо темна більша частина її вершин.
-            let dark = if p.tex.is_some() { false } else if p.vcol.is_empty() { is_dark(p.color.unwrap_or(DEFAULT_COLOR)) } else {
+            let plain = p.tex.is_none() && is_dark(p.color.unwrap_or(DEFAULT_COLOR));
+            let dark = if p.vcol.is_empty() || p.tex.is_some() { plain } else {
                 let step = (p.vcol.len() / 20_000).max(1);
                 let (n, d) = p.vcol.iter().step_by(step).fold((0, 0), |(n, d), c| (n + 1, d + is_dark([c[0], c[1], c[2]]) as usize));
                 d * 2 > n
             };
-            // Кілька частин можуть ділити одну картинку: на відеокарту вона йде щоразу, зате код простий.
-            let tex = match &p.tex { Some(t) => Some(unsafe { texture(gl, t)? }), None => None };
-            self.parts.push(GpuPart { body, lod: [None, None], chunks: vec![], outward: false, bounds: shybka_core::mesh::bounds(p), lines: None, color, dark, vc: !p.vcol.is_empty(), tex });
+            let tex = match &p.tex {
+                Some(t) => Some(match known.get(&Arc::as_ptr(t)) { Some(id) => *id, None => {
+                    let id = unsafe { texture(gl, t)? };
+                    self.textures.push(id);
+                    known.insert(Arc::as_ptr(t), id);
+                    id
+                } }),
+                None => None,
+            };
+            self.parts.push(GpuPart { body, lod: [None, None], chunks: vec![], outward: false, bounds: shybka_core::mesh::bounds(p), lines: None, color, dark: [plain, dark], vc: !p.vcol.is_empty(), mapped: p.mapped, role: p.role, under: 0.0, tex });
+        }
+        // Поверхні різних кольорів на одній висоті мерехтіли б. Як і в слайсері, зверху та частина, що у списку пізніше.
+        let (mut n, mut last) = (0.0f32, None);
+        for (g, p) in self.parts.iter_mut().zip(parts).rev() {
+            let key = (g.color, g.vc, g.tex.is_some());
+            if last.is_some_and(|l| l != key) || p.mapped { n = (n + 1.0).min(15.0); }
+            last = Some(key);
+            g.under = n;
         }
         Ok(())
     }
     /// Фоновий аналіз готовий: підміняємо геометрію на зшиту й додаємо ребра.
-    pub fn refine(&mut self, gl: &glow::Context, i: usize, welded: Option<&Part>, lines: &[[f32; 3]], lod: &[Vec<u32>; 2], chunks: Vec<Chunk>, outward: bool) {
+    pub fn refine(&mut self, gl: &glow::Context, i: usize, welded: Option<&Part>, lines: &[[f32; 3]], lod: &[Lod; 2], chunks: Vec<Chunk>, outward: bool) {
         self.last = None;
         let Some(g) = self.parts.get_mut(i) else { return };
         unsafe {
-            if let Some(b) = welded.and_then(|p| buffer(gl, &p.pos, &p.idx, &[], &[]).ok()) { free(gl, std::mem::replace(&mut g.body, b)); }
+            if let Some(b) = welded.and_then(|p| buffer(gl, &p.pos, &p.idx, &tint(&p.vcol), &[]).ok()) { free(gl, std::mem::replace(&mut g.body, b)); }
             g.outward = outward;
-            for (b, l) in g.lod.iter_mut().zip(lod).filter(|x| !x.1.is_empty()) { *b = reindex(gl, &g.body, l).ok(); }
+            for (b, l) in g.lod.iter_mut().zip(lod).filter(|x| !x.1.idx.is_empty()) {
+                *b = if l.pos.is_empty() { reindex(gl, &g.body, &l.idx) } else { buffer(gl, &l.pos, &l.idx, &tint(&l.vcol), &[]) }.ok();
+            }
             g.chunks = chunks;
             if !lines.is_empty() { g.lines = buffer(gl, lines, &[], &[], &[]).ok(); }
         }
@@ -345,25 +391,28 @@ impl Renderer {
         if sc { gl.enable(glow::SCISSOR_TEST); }
     }
     /// Показує сцену у вікні. Якщо нічого не змінилося, просто копіює готовий кадр.
-    /// Під час руху якість підлаштовується під відеокарту; `true` означає, що кадр спрощений
-    /// і після зупинки його треба намалювати ще раз.
-    pub fn show(&mut self, gl: &glow::Context, f: &Frame, at: [i32; 4]) -> bool {
+    /// Під час руху якість підлаштовується під відеокарту. Відповідь - через скільки мілісекунд намалювати ще раз:
+    /// спрощений кадр після зупинки м'яко змінюється повним.
+    pub fn show(&mut self, gl: &glow::Context, f: &Frame, at: [i32; 4]) -> Option<u64> {
         let [x, y, w, h] = at;
-        if w < 1 || h < 1 { return false; }
+        if w < 1 || h < 1 { return None; }
         unsafe {
             let screen = bound(gl);
             let idle = self.drawn.elapsed().as_millis();
             let changed = self.last.as_ref() != Some(f);
             let resized = self.targets[0].as_ref().is_none_or(|t| t.size != (w, h));
             let moving = changed && self.last.as_ref().is_some_and(|l| l.view != f.view || idle < 250);
-            let settle = !changed && !resized && self.shown == 1 && idle >= 120;
+            let settle = !changed && !resized && self.shown == 1 && idle >= self.wait() as u128;
             if changed || resized || settle {
+                // Нова або щойно уточнена модель: заздалегідь міряємо повний кадр, щоб уже перший рух був плавним.
+                let fresh = self.last.is_none();
+                if fresh { gl.finish(); }
                 let tier = match (moving, self.quality) { (false, _) | (_, 2) => 0, (_, 0) => self.tier.max(1), _ => self.tier };
                 let (mut samples, scale, _) = TIERS[tier];
                 if self.quality == 0 { samples = samples.min(2); }
                 let slot = (tier > 0) as usize;
                 let size = if scale < 1.0 { (((w as f32 * scale) as i32).max(1), ((h as f32 * scale) as i32).max(1)) } else { (w, h) };
-                if !target(gl, &mut self.targets[slot], size, samples) { gl.bind_framebuffer(glow::FRAMEBUFFER, screen); return false; }
+                if !target(gl, &mut self.targets[slot], size, samples) { gl.bind_framebuffer(glow::FRAMEBUFFER, screen); return None; }
                 let (ms, out) = self.targets[slot].as_ref().map(|t| (t.ms, t.out)).unwrap();
                 let t = Instant::now();
                 gl.disable(glow::SCISSOR_TEST);
@@ -373,26 +422,55 @@ impl Renderer {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(ms));
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(out));
                 gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-                if moving || settle || self.stats {
+                if moving || settle || fresh || self.stats {
                     gl.finish();
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
                     if self.stats { eprintln!("кадр {ms:.1} мс, якість {tier}{}", if moving { ", рух" } else { "" }); }
                     if moving { self.adapt(ms); }
+                    if tier == 0 { self.full = ms; }
+                    if fresh && !moving && self.quality < 2 { (self.tier, self.slow, self.calm) = (self.needed(ms), 0, 0); }
                     // Кадр після зупинки повний: якщо він швидкий (скажімо, модель наблизили), рухаємо далі в повній якості.
                     if settle && ms < self.limit() * 0.75 { (self.tier, self.slow, self.patience) = (0, 0, 15); }
                 }
                 self.shown = slot;
+                self.fading = settle && self.targets[1].is_some();
                 self.last = Some(f.clone());
                 self.drawn = Instant::now();
             }
-            let Some(t) = &self.targets[self.shown] else { return false };
+            // Поки триває перехід, знизу лежить полегшений кадр, а повний проступає поверх.
+            let k = if self.fading { self.drawn.elapsed().as_secs_f32() * 1000.0 / FADE_MS } else { 1.0 };
+            if k >= 1.0 { self.fading = false; }
+            let Some(t) = &self.targets[if self.fading { 1 } else { self.shown }] else { return None };
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(t.out));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
             gl.disable(glow::SCISSOR_TEST);
             gl.blit_framebuffer(0, 0, t.size.0, t.size.1, x, y, x + w, y + h, glow::COLOR_BUFFER_BIT, if t.size == (w, h) { glow::NEAREST } else { glow::LINEAR });
             gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            if let Some(full) = self.targets[0].as_ref().filter(|_| self.fading) {
+                gl.viewport(x, y, w, h);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(self.fade.id));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(full.tex));
+                gl.uniform_1_f32(self.fade.loc.get("a"), k * k * (3.0 - 2.0 * k));
+                gl.bind_vertex_array(Some(self.empty));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.bind_vertex_array(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.use_program(None);
+            }
         }
-        self.shown == 1
+        if self.fading { Some(0) } else { (self.shown == 1).then_some(self.wait() + 10) }
+    }
+    /// Пауза перед повним кадром. Якщо він довгий, чекаємо довше: коротка зупинка посеред руху не має смикати.
+    fn wait(&self) -> u64 { (120.0 + self.full * 0.6).min(450.0) as u64 }
+    /// На скільки сходинок треба спуститися, якщо кадр малювався стільки.
+    fn needed(&self, ms: f32) -> usize {
+        let r = ms / self.limit();
+        [1.0, 1.5, 2.5, 5.0, 10.0].iter().filter(|k| r > **k).count()
     }
     /// Найдовший кадр, який ще не заважає руху.
     fn limit(&self) -> f32 { if self.quality == 0 { 18.0 } else { 33.0 } }
@@ -430,9 +508,7 @@ impl Renderer {
                     }
                     px = Some(b.chunks_exact(row).rev().flatten().copied().collect());
                 }
-                gl.delete_framebuffer(t.ms);
-                gl.delete_framebuffer(t.out);
-                for r in t.rb { gl.delete_renderbuffer(r); }
+                drop_target(gl, t);
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, old);
             gl.viewport(vp[0], vp[1], vp[2], vp[3]);
@@ -454,7 +530,7 @@ impl Renderer {
             self.slow = 0;
             // Якщо щойно піднята якість не втрималась, наступного разу чекаємо довше.
             if self.calm < 5 && self.tier > 0 { self.patience = (self.patience * 2).min(600); }
-            self.tier = (self.tier + if ms > 66.0 { 2 } else { 1 }).min(TIERS.len() - 1);
+            self.tier = (self.tier + self.needed(ms)).min(TIERS.len() - 1);
             self.calm = 0;
         } else {
             self.slow = 0;
@@ -483,12 +559,19 @@ impl Renderer {
             m4(p, "proj", &f.proj);
             v3(p, "up", f.view.transform_vector3(Vec3::Z).to_array());
             b1(p, "ortho", f.ortho);
+            b1(p, "masked", false);
+            b1(p, "rest", false);
+            gl.uniform_1_i32(p.loc.get("hide"), f.hide as i32);
             b1(p, "sect", f.cut.is_some());
             v4(p, "cut", f.cut.unwrap_or(Vec4::ZERO));
             let mvp = f.proj * f.view * f.model;
             let seen: Vec<bool> = self.parts.iter().zip(&f.visible).map(|(g, v)| *v && in_view(&mvp, g.bounds)).collect();
             let shown = || self.parts.iter().zip(&seen).filter(|x| *x.1).map(|x| x.0);
+            // Частково сховане тіло вже не замкнене: видно його зсередини, а ребра висіли б у повітрі.
+            let whole = || self.parts.iter().zip(seen.iter().zip(&f.partial)).filter(|x| *x.1 .0 && !*x.1 .1).map(|x| x.0);
             let level = TIERS[tier].2;
+            // Ребра в русі малюємо, лише поки їх небагато на всю сцену.
+            let edges = level == 0 || shown().filter_map(|g| g.lines.as_ref()).map(|l| l.n as i64).sum::<i64>() < 400_000;
             // Повну важку сітку малюємо шматками, лише ті, що в кадрі.
             let solid = |g: &GpuPart, kind: u32| {
                 let b = g.level(level);
@@ -551,15 +634,19 @@ impl Renderer {
                 b1(p, "flatc", false);
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(1.0, 1.0);
-                for g in shown() {
-                    b1(p, "vc", g.vc && !f.gray);
+                for (g, (_, part)) in self.parts.iter().zip(seen.iter().zip(&f.partial)).filter(|x| *x.1 .0) {
+                    b1(p, "vc", g.vc && !f.gray && (f.paint || !g.mapped));
+                    b1(p, "masked", g.mapped && f.paint && f.hide != 0);
                     b1(p, "textured", g.tex.is_some() && !f.gray);
                     if g.tex.is_some() { gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, g.tex); }
                     v4(p, "color", Vec3::from(if f.gray { gray } else { g.color }).extend(alpha));
-                    if cull && g.outward { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
+                    if cull && g.outward && !part { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
+                    gl.polygon_offset(1.0 + g.under * 0.05, 1.0 + g.under * 2.0);
                     solid(g, glow::TRIANGLES);
                 }
+                gl.polygon_offset(1.0, 1.0);
                 gl.disable(glow::CULL_FACE);
+                b1(p, "masked", false);
                 if let Some(cut) = f.cut.filter(|_| f.mode != Mode::Xray) {
                     // Рахуємо входи й виходи променя крізь залишок тіла: де вони не парні, там відкритий зріз.
                     gl.enable(glow::STENCIL_TEST);
@@ -620,17 +707,75 @@ impl Renderer {
                 // У мобільному OpenGL ліній із трикутників немає: з'єднуємо вершини ламаною.
                 if !self.es { gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE); }
                 for g in shown() {
-                    v4(p, "color", Vec3::from(if f.gray { gray } else if g.dark { LIGHT_EDGE } else { g.color }).extend(1.0));
+                    b1(p, "masked", g.mapped && f.paint && f.hide != 0);
+                    v4(p, "color", Vec3::from(if f.gray { gray } else if g.dark[0] { LIGHT_EDGE } else { g.color }).extend(1.0));
                     solid(g, if self.es { glow::LINE_STRIP } else { glow::TRIANGLES });
                 }
                 if !self.es { gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL); }
+                b1(p, "masked", false);
             } else if f.mode != Mode::Faces {
-                for g in shown() { if let Some(l) = g.lines.as_ref().filter(|l| level == 0 || l.n < 400_000) {
-                    v4(p, "color", Vec3::from(if g.dark && !f.gray { LIGHT_EDGE } else { f.edge }).extend(1.0));
+                for g in whole() { if let Some(l) = g.lines.as_ref().filter(|_| edges) {
+                    v4(p, "color", Vec3::from(if g.dark[f.paint as usize] && !f.gray { LIGHT_EDGE } else { f.edge }).extend(1.0));
                     draw(gl, l, glow::LINES);
                 } }
             }
             if f.mode != Mode::Xray { grid(); }
+            // Сховані філаменти: ледь помітні грані й виразніші ребра.
+            if f.faded.iter().any(|g| *g) {
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                b1(p, "rest", true);
+                for (i, g) in self.parts.iter().enumerate().filter(|(i, g)| f.faded[*i] && in_view(&mvp, g.bounds)) {
+                    let part = f.partial[i];
+                    b1(p, "flatc", false);
+                    b1(p, "vc", g.vc && !f.gray && (f.paint || !g.mapped));
+                    b1(p, "textured", g.tex.is_some() && !f.gray);
+                    b1(p, "masked", part);
+                    if g.tex.is_some() { gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, g.tex); }
+                    if cull && g.outward && !part { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
+                    v4(p, "color", Vec3::from(if f.gray { gray } else { g.color }).extend(0.13));
+                    draw(gl, g.level(level), glow::TRIANGLES);
+                    if let Some(l) = g.lines.as_ref().filter(|l| level == 0 || l.n < 400_000) {
+                        b1(p, "flatc", true);
+                        b1(p, "masked", false);
+                        // Ребро кольору деталі, світліше на темному тлі й темніше на світлому: чорне на прозорому губиться.
+                        let col = Vec3::from(if f.gray { gray } else { g.color });
+                        v4(p, "color", if f.bg[1] < 0.5 { col.lerp(Vec3::ONE, 0.4) } else { col * 0.45 }.extend(0.6));
+                        draw(gl, l, glow::LINES);
+                    }
+                }
+                b1(p, "rest", false);
+                b1(p, "masked", false);
+                gl.disable(glow::CULL_FACE);
+                gl.disable(glow::BLEND);
+            }
+            // Службові частини: крізь модель ледь видно, перед нею - виразніше.
+            if f.ghost.iter().any(|g| *g) {
+                b1(p, "vc", false);
+                b1(p, "textured", false);
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                for (test, a) in [(glow::GREATER, 0.16), (glow::LEQUAL, 0.42)] {
+                    gl.depth_func(test);
+                    for (g, _) in self.parts.iter().zip(&f.ghost).filter(|x| *x.1 && in_view(&mvp, x.0.bounds)) {
+                        let col = if f.gray { gray } else { g.role.color().map(|c| c as f32 / 255.0) };
+                        b1(p, "flatc", false);
+                        if g.outward { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
+                        v4(p, "color", Vec3::from(col).extend(a));
+                        draw(gl, g.level(level), glow::TRIANGLES);
+                        if let Some(l) = g.lines.as_ref().filter(|l| level == 0 || l.n < 400_000) {
+                            b1(p, "flatc", true);
+                            v4(p, "color", if f.bg[1] < 0.5 { Vec3::from(col).lerp(Vec3::ONE, 0.25) } else { Vec3::from(col) * 0.5 }.extend(a * 1.6));
+                            draw(gl, l, glow::LINES);
+                        }
+                    }
+                }
+                gl.disable(glow::CULL_FACE);
+                gl.depth_func(glow::LEQUAL);
+                gl.disable(glow::BLEND);
+            }
             gl.depth_mask(true);
             gl.disable(glow::DEPTH_TEST);
             gl.bind_texture(glow::TEXTURE_2D, None);

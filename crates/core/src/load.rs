@@ -1,6 +1,6 @@
 //! Читання файлів. Кожен формат зводиться до списку `Part`: координати + (необов'язково) індекси й кольори.
 use crate::formats::Reader;
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -20,6 +20,20 @@ pub fn shown(c: [u8; 3]) -> [u8; 3] {
 /// Чи такий темний колір, що звичайних чорних ребер на ньому не видно.
 pub fn is_dark(c: [u8; 3]) -> bool { c[0].max(c[1]).max(c[2]) < 80 }
 
+/// Призначення тіла у проєкті слайсера. Усе, крім звичайного, не друкується саме по собі.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role { #[default] Normal, Negative, Modifier, Enforcer, Blocker }
+impl Role {
+    /// Службові види в порядку показу, з назвами.
+    pub const HELPERS: [(Role, &'static str); 4] = [(Role::Negative, "Від'ємний об'єм"), (Role::Modifier, "Модифікатор"), (Role::Enforcer, "Примусова підтримка"), (Role::Blocker, "Без підтримки")];
+    /// Колір службової частини: віднімання червоне, модифікатор зелений, підтримка жовта, її заборона синя.
+    pub fn color(self) -> [u8; 3] { match self { Role::Normal => DEFAULT_COLOR, Role::Negative => [224, 76, 66], Role::Modifier => [72, 184, 98], Role::Enforcer => [240, 200, 50], Role::Blocker => [78, 140, 236] } }
+}
+
+/// Дані друку з проєкту слайсера: кольори й типи філаментів по порядку, столи з номерами й назвами.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Print { pub fils: Vec<([u8; 3], String)>, pub plates: Vec<(u16, String)> }
+
 #[derive(Default, Clone)]
 pub struct Part {
     pub name: String,
@@ -35,6 +49,13 @@ pub struct Part {
     pub tex: Option<Arc<Texture>>,
     /// Сітка до розфарбування: фарба ділить трикутники, а розміри, ребра й лінійка рахуються за цією.
     pub base: Option<Arc<Part>>,
+    pub role: Role,
+    /// Номер столу, 0 - невідомо.
+    pub plate: u16,
+    /// Номер філамента від одиниці, 0 - невідомо.
+    pub slot: u8,
+    /// Четверте число кольору вершини - номер філамента (розфарбовані тіла).
+    pub mapped: bool,
 }
 /// Розпакована картинка, RGBA.
 pub struct Texture { pub w: u32, pub h: u32, pub px: Vec<u8> }
@@ -119,7 +140,7 @@ pub fn ext(p: &Path) -> String {
 
 /// Розібрана модель. `skipped` - скільки граней точної геометрії не вдалося побудувати.
 #[derive(Clone, Default)]
-pub struct Loaded { pub parts: Vec<Part>, pub skipped: usize }
+pub struct Loaded { pub parts: Vec<Part>, pub skipped: usize, pub print: Print }
 
 pub fn load(path: &Path) -> Res<Loaded> {
     let data = std::fs::read(path).map_err(|e| format!("Не вдалося прочитати файл: {e}"))?;
@@ -130,7 +151,7 @@ pub fn load(path: &Path) -> Res<Loaded> {
 pub fn load_bytes(data: &[u8], path: &Path, on_disk: bool) -> Res<Loaded> {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let e = ext(path);
-    let mut skipped = 0;
+    let (mut skipped, mut print) = (0, Print::default());
     let via_assimp = || crate::assimp::load(data, on_disk.then_some(path), &e);
     let mut parts = match crate::formats::reader(&e) {
         Some(Reader::Own) => match e.as_str() {
@@ -138,7 +159,7 @@ pub fn load_bytes(data: &[u8], path: &Path, on_disk: bool) -> Res<Loaded> {
             "obj" => obj(data, path, &stem)?,
             "ply" => ply(data, &stem)?,
             "off" => off(data, &stem)?,
-            "3mf" => threemf(data)?,
+            "3mf" => { let (v, p) = threemf(data)?; print = p; v }
             "amf" => amf(data)?,
             // Стиснений glTF (Draco) розпаковує Assimp.
             _ => gltf_file(data, path).or_else(|e| via_assimp().map_err(|_| e))?,
@@ -153,10 +174,12 @@ pub fn load_bytes(data: &[u8], path: &Path, on_disk: bool) -> Res<Loaded> {
     if parts.is_empty() {
         return err("У файлі немає поверхонь, які можна показати");
     }
+    // Самі лише службові частини: тоді вони і є моделлю.
+    if parts.iter().all(|p| p.role != Role::Normal) { for p in &mut parts { (p.role, p.hidden) = (Role::Normal, false); } }
     for (i, p) in parts.iter_mut().enumerate() {
         if p.name.trim().is_empty() { p.name = if i == 0 { stem.clone() } else { format!("Тіло {}", i + 1) }; }
     }
-    Ok(Loaded { parts, skipped })
+    Ok(Loaded { parts, skipped, print })
 }
 
 // ---------- спільне ----------
@@ -765,85 +788,171 @@ fn model_xml(b: &[u8], me: &str) -> ModelXml {
     out
 }
 
-/// Назви, кольори філаментів і службові тіла з проєктів Bambu Studio / OrcaSlicer.
+/// Частина об'єкта PrusaSlicer: відрізок спільного списку трикутників.
+struct Vol { from: u32, to: u32, ext: u32, name: String, role: Role }
+/// Назви, філаменти, столи й службові тіла з проєктів Bambu Studio / OrcaSlicer і PrusaSlicer.
+/// Частини Bambu мають ключ (об'єкт, частина), столи - (об'єкт, номер його входження у сцену).
 #[derive(Default)]
-struct Slicer { name: HashMap<u32, String>, color: HashMap<u32, [u8; 3]>, part_name: HashMap<(u32, u32), String>, part_color: HashMap<(u32, u32), [u8; 3]>, helper: HashMap<(u32, u32), bool>,
-    /// Кольори філаментів по порядку; у PrusaSlicer ще й філамент об'єкта та його частин (перший і останній трикутник).
-    fil: Vec<[u8; 3]>, extruder: HashMap<u32, u32>, ranges: HashMap<u32, Vec<(u32, u32, u32)>> }
+struct Slicer { name: HashMap<u32, String>, part_name: HashMap<(u32, u32), String>, role: HashMap<(u32, u32), Role>,
+    ext: HashMap<u32, u32>, part_ext: HashMap<(u32, u32), u32>, vols: HashMap<u32, Vec<Vol>>, prusa: bool,
+    place: HashMap<(u32, u32), u16>, print: Print,
+    /// Межі області друку першого столу.
+    bed: Option<(Vec2, Vec2)> }
 impl Slicer {
-    fn filament(&self, n: u32) -> [u8; 3] {
-        let i = n.max(1) as usize - 1;
-        self.fil.get(i).copied().unwrap_or(crate::paint::SPARE[i % crate::paint::SPARE.len()])
+    fn known(&self, n: u32) -> Option<[u8; 3]> { self.print.fils.get(n.max(1) as usize - 1).map(|f| f.0) }
+    fn filament(&self, n: u32) -> [u8; 3] { self.known(n).unwrap_or(spare(n.max(1) as usize - 1)) }
+    /// Колір філамента разом із номером: так його видно і в розфарбованій сітці.
+    fn ink(&self, n: u32) -> [u8; 4] { let c = self.filament(n); [c[0], c[1], c[2], n.clamp(1, 255) as u8] }
+    fn set_filaments(&mut self, col: Vec<Option<[u8; 3]>>, kind: Vec<String>) {
+        if col.iter().all(Option::is_none) { return; }
+        self.print.fils = col.into_iter().take(255).enumerate().map(|(i, c)| (c.unwrap_or(spare(i)), kind.get(i).cloned().unwrap_or_default())).collect();
     }
-    /// Проєкт PrusaSlicer: кольори в текстовому файлі, частини об'єкта - відрізки спільного списку трикутників.
+    /// Проєкт PrusaSlicer: кольори в текстовому файлі.
     fn prusa(&mut self, settings: &[u8], project: &[u8]) {
-        let list = |key: &[u8]| -> Vec<Option<[u8; 3]>> {
-            lines(project).find_map(|l| l.trim_ascii().strip_prefix(b"; ")?.strip_prefix(key)?.strip_prefix(b" = ")).map_or(vec![], |v| v.split(|c| *c == b';').map(|c| hex(c.trim_ascii())).collect())
+        self.prusa = true;
+        let list = |key: &[u8]| -> Vec<&[u8]> {
+            lines(project).find_map(|l| l.trim_ascii().strip_prefix(b"; ")?.strip_prefix(key)?.strip_prefix(b" = ")).map_or(vec![], |v| v.split(|c| *c == b';').map(|c| c.trim_ascii()).collect())
         };
         let (own, fil) = (list(b"extruder_colour"), list(b"filament_colour"));
-        self.fil = (0..own.len().max(fil.len())).map_while(|i| own.get(i).copied().flatten().or(fil.get(i).copied().flatten())).collect();
+        let col = |v: &[&[u8]], i: usize| v.get(i).and_then(|c| hex(c));
+        self.set_filaments((0..own.len().max(fil.len())).map(|i| col(&own, i).or(col(&fil, i))).collect(), list(b"filament_type").into_iter().map(kind).collect());
         let mut ob = 0;
         for t in tags(settings).filter(|t| !t.close) {
             match t.name {
                 b"object" => ob = t.id("id").unwrap_or(0),
-                b"volume" => if let (Some(a), Some(b)) = (t.id("firstid"), t.id("lastid")) { self.ranges.entry(ob).or_default().push((a, b, 0)); }
-                b"metadata" if t.get("key") == Some(b"extruder") => {
-                    let n = t.id("value").unwrap_or(0);
-                    match t.get("type") {
-                        Some(b"object") => { self.extruder.insert(ob, n); }
-                        Some(b"volume") => if let Some(r) = self.ranges.get_mut(&ob).and_then(|r| r.last_mut()) { r.2 = n; }
+                b"volume" => if let (Some(from), Some(to)) = (t.id("firstid"), t.id("lastid")) { self.vols.entry(ob).or_default().push(Vol { from, to, ext: 0, name: String::new(), role: Role::Normal }); }
+                b"metadata" => {
+                    let (Some(k), Some(v)) = (t.get("key"), t.get("value")) else { continue };
+                    match (t.get("type"), k) {
+                        (Some(b"object"), b"extruder") => { self.ext.insert(ob, t.id("value").unwrap_or(0)); }
+                        (Some(b"object"), b"name") => { self.name.insert(ob, unescape(v)); }
+                        (Some(b"volume"), _) => if let Some(r) = self.vols.get_mut(&ob).and_then(|r| r.last_mut()) { match k {
+                            b"extruder" => r.ext = t.id("value").unwrap_or(0),
+                            b"name" => r.name = unescape(v),
+                            b"volume_type" => r.role = match v { b"NegativeVolume" => Role::Negative, b"ParameterModifier" => Role::Modifier, b"SupportEnforcer" => Role::Enforcer, b"SupportBlocker" => Role::Blocker, _ => Role::Normal },
+                            // Так модифікатори записували старі версії.
+                            b"modifier" if v == b"1" => r.role = Role::Modifier,
+                            _ => {}
+                        } },
                         _ => {}
                     }
                 }
                 _ => {}
             }
         }
-        for r in self.ranges.values_mut() { r.sort_unstable(); }
+        for r in self.vols.values_mut() { r.sort_by_key(|v| v.from); }
     }
+}
+fn spare(i: usize) -> [u8; 3] { crate::paint::SPARE[i % crate::paint::SPARE.len()] }
+/// Тип пластику з файлу: короткий і без сміття.
+fn kind(b: &[u8]) -> String { String::from_utf8_lossy(b).trim_matches(|c: char| c == '"' || c.is_whitespace()).chars().filter(|c| !c.is_control()).take(16).collect() }
+/// Список рядків із JSON: `"key": ["a", "b"]`.
+fn strings<'a>(json: &'a [u8], key: &str) -> Vec<&'a [u8]> {
+    let find = || {
+        let r = &json[memchr::memmem::find(json, format!("\"{key}\"").as_bytes())?..];
+        let r = &r[memchr::memchr(b'[', r)?..];
+        Some(&r[..memchr::memchr(b']', r)?])
+    };
+    find().map_or(vec![], |r| r.split(|c| *c == b'"').skip(1).step_by(2).collect())
 }
 fn slicer(settings: &[u8], project: &[u8]) -> Slicer {
     let mut s = Slicer::default();
-    let mut fil: Vec<[u8; 3]> = vec![];
-    if let Some(i) = memchr::memmem::find(project, b"\"filament_colour\"") {
-        let r = &project[i..];
-        if let (Some(a), Some(z)) = (memchr::memchr(b'[', r), memchr::memchr(b']', r)) {
-            if a < z { fil = r[a..z].split(|c| *c == b'"').filter(|w| w.starts_with(b"#")).filter_map(hex).collect(); }
-        }
-    }
-    let (mut ob, mut part) = (0, None);
+    s.set_filaments(strings(project, "filament_colour").into_iter().map(hex).collect(), strings(project, "filament_type").into_iter().map(kind).collect());
+    let area: Vec<Vec2> = strings(project, "printable_area").into_iter().filter_map(|p| {
+        let i = memchr::memchr(b'x', p)?;
+        Some(Vec2::new(num(&p[..i])?, num(&p[i + 1..])?)).filter(|v| v.is_finite())
+    }).collect();
+    s.bed = area.iter().copied().reduce(Vec2::min).zip(area.iter().copied().reduce(Vec2::max)).filter(|(a, b)| (*b - *a).min_element() > 0.0);
+    // Стіл, який зараз читаємо: номер, назва, а в ньому об'єкт та його входження.
+    let (mut ob, mut part, mut plate, mut inst) = (0, None, None::<(u16, String)>, (None, 0));
     for t in tags(settings) {
         match t.name {
+            b"plate" if !t.close => { plate = Some((0, String::new())); }
+            b"plate" => if let Some(p) = plate.take().filter(|p| p.0 > 0 && s.print.plates.len() < 1000) { s.print.plates.push(p); },
+            b"model_instance" if !t.close => inst = (None, 0),
+            b"model_instance" => if let (Some(p), Some(o)) = (&plate, inst.0) { s.place.insert((o, inst.1), p.0); },
             b"object" if !t.close => { ob = t.id("id").unwrap_or(0); part = None; }
             b"part" if !t.close => {
                 part = t.id("id");
-                if let Some(p) = part { s.helper.insert((ob, p), !matches!(t.get("subtype"), None | Some(b"normal_part"))); }
+                if let Some(p) = part { s.role.insert((ob, p), match t.get("subtype") {
+                    None | Some(b"normal_part") => Role::Normal, Some(b"negative_part") => Role::Negative,
+                    Some(b"support_enforcer") => Role::Enforcer, Some(b"support_blocker") => Role::Blocker, _ => Role::Modifier,
+                }); }
             }
             b"part" => part = None,
             b"metadata" if !t.close => {
                 let (Some(k), Some(v)) = (t.get("key"), t.get("value")) else { continue };
-                let c = || int(v).and_then(|e| fil.get((e - 1).max(0) as usize).copied());
+                if let Some(p) = &mut plate {
+                    match k {
+                        b"plater_id" => p.0 = t.id("value").and_then(|n| u16::try_from(n).ok()).unwrap_or(0),
+                        b"plater_name" => p.1 = unescape(v),
+                        b"object_id" => inst.0 = t.id("value"),
+                        b"instance_id" => inst.1 = t.id("value").unwrap_or(0),
+                        _ => {}
+                    }
+                    continue;
+                }
                 match (k, part) {
                     (b"name", None) => { s.name.insert(ob, unescape(v)); }
                     (b"name", Some(p)) => { s.part_name.insert((ob, p), unescape(v)); }
-                    (b"extruder", None) => { if let Some(c) = c() { s.color.insert(ob, c); } }
-                    (b"extruder", Some(p)) => { if let Some(c) = c() { s.part_color.insert((ob, p), c); } }
+                    (b"extruder", None) => { s.ext.insert(ob, t.id("value").unwrap_or(0)); }
+                    (b"extruder", Some(p)) => { s.part_ext.insert((ob, p), t.id("value").unwrap_or(0)); }
                     _ => {}
                 }
             }
             _ => {}
         }
     }
-    s.fil = fil;
     s
 }
 
-fn threemf(b: &[u8]) -> Res<Vec<Part>> {
+/// Стіл, на який тіла з такими межами хоч трохи заходять; якщо таких кілька - де найбільше перекриття. 0 - жоден.
+/// Bambu Studio й OrcaSlicer ставлять столи квадратом, рядами донизу, з проміжком у п'яту частину столу.
+fn plate_at(bed: (Vec2, Vec2), count: usize, lo: Vec2, hi: Vec2) -> u16 {
+    let cols = (count as f32).sqrt().ceil() as usize;
+    let step = (bed.1 - bed.0) * 1.2;
+    (0..count).map(|i| {
+        let at = Vec2::new((i % cols) as f32, -((i / cols) as f32)) * step;
+        (i, (hi.min(bed.1 + at) - lo.max(bed.0 + at)).max(Vec2::ZERO).element_product())
+    }).filter(|x| x.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |x| x.0 as u16 + 1)
+}
+/// Трикутники кожної частини об'єкта; `None` - ті, що не належать жодній.
+fn volumes(tris: usize, vols: &[Vol]) -> Vec<(Option<&Vol>, Vec<u32>)> {
+    let mut out: Vec<Vec<u32>> = vec![vec![]; vols.len() + 1];
+    for t in 0..tris as u32 {
+        let k = vols.partition_point(|r| r.from <= t);
+        out[if k > 0 && t <= vols[k - 1].to { k } else { 0 }].push(t);
+    }
+    out.into_iter().enumerate().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.checked_sub(1).map(|k| &vols[k]), v)).collect()
+}
+/// Окреме тіло з частини трикутників, лише зі своїми вершинами.
+fn excerpt(o: &Obj, tris: &[u32], map: &mut Vec<u32>) -> Obj {
+    map.resize(o.pos.len(), u32::MAX);
+    let (mut p, mut used) = (Obj::default(), vec![]);
+    for t in tris { for i in &o.idx[*t as usize * 3..*t as usize * 3 + 3] {
+        // Хибний номер лишається хибним: такий трикутник відкинуть пізніше.
+        let Some(m) = map.get_mut(*i as usize) else { p.idx.push(u32::MAX); continue };
+        if *m == u32::MAX { *m = p.pos.len() as u32; p.pos.push(o.pos[*i as usize]); used.push(*i); }
+        p.idx.push(*m);
+    } }
+    for i in used { map[i as usize] = u32::MAX; }
+    if !o.col.is_empty() { p.col = tris.iter().map(|t| o.col.get(*t as usize).copied().unwrap_or(DEFAULT_COLOR)).collect(); }
+    let mut k = 0;
+    for (n, t) in tris.iter().enumerate() {
+        while k < o.paint.len() && o.paint[k].0 < *t { k += 1; }
+        if let Some(x) = o.paint.get(k).filter(|x| x.0 == *t) { p.paint.push((n as u32, x.1.clone())); }
+    }
+    p
+}
+
+fn threemf(b: &[u8]) -> Res<(Vec<Part>, Print)> {
     let mut z = zip::ZipArchive::new(Cursor::new(b)).map_err(|_| "Архів 3MF пошкоджений")?;
     let names: Vec<String> = z.file_names().map(String::from).collect();
     let mut get = |n: &str| -> Option<Vec<u8>> {
         let real = names.iter().find(|r| r.trim_start_matches('/').eq_ignore_ascii_case(n))?;
         let mut v = vec![];
-        z.by_name(real).ok()?.read_to_end(&mut v).ok()?;
+        // Межа - від архівів, що розпаковуються в нескінченність.
+        z.by_name(real).ok()?.take(4 << 30).read_to_end(&mut v).ok()?;
         Some(v)
     };
     let root = get("_rels/.rels").and_then(|r| {
@@ -854,62 +963,100 @@ fn threemf(b: &[u8]) -> Res<Vec<Part>> {
     let files: Vec<(String, Vec<u8>)> = names.iter().map(|n| n.trim_start_matches('/').to_string())
         .filter(|n| n.to_lowercase().ends_with(".model")).filter_map(|n| { let d = get(&n)?; Some((n, d)) }).collect();
     let mut sl = slicer(&get("Metadata/model_settings.config").unwrap_or_default(), &get("Metadata/project_settings.config").unwrap_or_default());
-    if sl.fil.is_empty() {
+    if sl.print.fils.is_empty() {
         if let Some(p) = get("Metadata/Slic3r_PE.config") { sl.prusa(&get("Metadata/Slic3r_PE_model.config").unwrap_or_default(), &p); }
     }
     let models: HashMap<String, ModelXml> = files.par_iter().map(|(n, d)| (n.to_lowercase(), model_xml(d, n))).collect();
     let main = models.get(&root.to_lowercase()).ok_or("У 3MF немає моделі")?;
 
     #[derive(Clone, Default)]
-    struct Ctx { name: String, color: Option<[u8; 3]>, hidden: bool, top: u32 }
-    fn walk(ms: &HashMap<String, ModelXml>, sl: &Slicer, u: &Use, m: Affine3A, cx: Ctx, depth: u32, total: &mut usize, out: &mut Vec<Part>) -> Res<()> {
-        let Some(o) = ms.get(&u.path.to_lowercase()).and_then(|x| x.objs.get(&u.id)) else { return Ok(()) };
-        if depth > 16 || out.len() > 20_000 { return err("Надто складна структура 3MF"); }
-        let m = m * u.m;
-        let mut cx = cx;
-        if depth == 0 { cx.top = u.id; }
-        if depth == 0 && sl.name.contains_key(&u.id) { cx.name = sl.name[&u.id].clone() }
-        else if !o.name.is_empty() { cx.name = o.name.clone() }
-        let key = (cx.top, u.id);
-        if let Some(n) = sl.part_name.get(&key).filter(|n| !n.is_empty()) { cx.name = n.clone() }
-        cx.color = sl.part_color.get(&key).copied().or(o.color).or(cx.color)
-            .or(if depth == 0 { sl.color.get(&u.id).copied() } else { None });
-        cx.hidden |= o.other || sl.helper.get(&key).copied().unwrap_or(false);
-        if !o.idx.is_empty() {
-            *total += o.idx.len() / 3;
-            if *total > MAX_TRIS { return err("Модель надто велика"); }
-            let pos = o.pos.par_iter().map(|p| m.transform_point3((*p).into()).to_array()).collect();
-            let mut p = Part { name: cx.name.clone(), color: cx.color, hidden: cx.hidden, pos, idx: o.idx.clone(), ..Default::default() };
-            // PrusaSlicer: філамент частини, а якщо не вказано - об'єкта.
-            let ranges = sl.ranges.get(&u.id).map_or(&[][..], |r| r);
-            let own = sl.extruder.get(&u.id).copied().unwrap_or(0);
-            let part = |t: usize| {
-                let r = ranges.get(ranges.partition_point(|r| r.0 as usize <= t).wrapping_sub(1)).filter(|r| t <= r.1 as usize);
-                sl.filament(r.map(|r| r.2).filter(|n| *n > 0).unwrap_or(own))
-            };
-            if !o.paint.is_empty() {
-                let plain = cx.color.unwrap_or_else(|| sl.filament(1));
-                p.color = p.color.or(Some(plain));
-                p = crate::paint::apply(p, &o.paint, |t| o.col.get(t).copied().unwrap_or_else(|| if ranges.is_empty() { plain } else { part(t) }), |n| sl.filament(n as u32));
-            } else if !o.col.is_empty() { p = colorize(p, o.col.clone()); }
-            // Нефарбовану модель з одного філамента лишаємо звичайного кольору.
-            else if ranges.iter().any(|r| r.2.max(1) != ranges[0].2.max(1)) { p = colorize(p, (0..o.idx.len() / 3).map(part).collect()); }
-            out.push(p);
+    struct Ctx { name: String, color: Option<[u8; 3]>, role: Role, slot: u32, plate: u16, top: u32 }
+    struct Walk<'a> { ms: &'a HashMap<String, ModelXml>, sl: &'a Slicer, total: usize, steps: usize, out: Vec<Part> }
+    impl Walk<'_> {
+        fn go(&mut self, u: &Use, m: Affine3A, mut cx: Ctx, depth: u32) -> Res<()> {
+            let (ms, sl) = (self.ms, self.sl);
+            let Some(o) = ms.get(&u.path.to_lowercase()).and_then(|x| x.objs.get(&u.id)) else { return Ok(()) };
+            // Порожні об'єкти, вкладені один в одного, множаться без кінця, хоч тіл і не додають.
+            self.steps += 1;
+            if depth > 16 || self.out.len() > 20_000 || self.steps > 200_000 { return err("Надто складна структура 3MF"); }
+            let m = m * u.m;
+            if depth == 0 { cx.top = u.id; }
+            if let Some(n) = sl.name.get(&u.id).filter(|n| depth == 0 && !n.is_empty()) { cx.name = n.clone() }
+            else if !o.name.is_empty() { cx.name = o.name.clone() }
+            let key = (cx.top, u.id);
+            if let Some(n) = sl.part_name.get(&key).filter(|n| !n.is_empty()) { cx.name = n.clone() }
+            let own = sl.part_ext.get(&key).copied().filter(|n| *n > 0);
+            let whole = if depth == 0 { sl.ext.get(&u.id).copied() } else { None };
+            cx.color = own.and_then(|n| sl.known(n)).or(o.color).or(cx.color).or(whole.filter(|_| !sl.prusa).and_then(|n| sl.known(n)));
+            if let Some(n) = own { cx.slot = n } else if depth == 0 { cx.slot = whole.unwrap_or(1).max(1) }
+            match sl.role.get(&key) { Some(r) if *r != Role::Normal => cx.role = *r, _ => if o.other && cx.role == Role::Normal { cx.role = Role::Modifier } }
+            if !o.idx.is_empty() {
+                self.total += o.idx.len() / 3;
+                if self.total > MAX_TRIS { return err("Модель надто велика"); }
+                match sl.vols.get(&u.id).map_or(&[][..], |v| v) {
+                    [] => self.add(o, m, &cx, None),
+                    [v] => self.add(o, m, &cx, Some(v)),
+                    vols => {
+                        let mut map = vec![];
+                        for (v, t) in volumes(o.idx.len() / 3, vols) { self.add(&excerpt(o, &t, &mut map), m, &cx, v); }
+                    }
+                }
+            }
+            for c in &o.uses { self.go(c, m, cx.clone(), depth + 1)?; }
+            Ok(())
         }
-        for c in &o.uses { walk(ms, sl, c, m, cx.clone(), depth + 1, total, out)?; }
-        Ok(())
+        fn add(&mut self, o: &Obj, m: Affine3A, cx: &Ctx, v: Option<&Vol>) {
+            let sl = self.sl;
+            let role = v.map(|v| v.role).filter(|r| *r != Role::Normal).unwrap_or(cx.role);
+            let slot = v.map(|v| v.ext).filter(|n| *n > 0).unwrap_or(cx.slot);
+            let color = cx.color.or(if sl.prusa { sl.known(slot) } else { None });
+            let name = v.map(|v| v.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| cx.name.clone());
+            let pos = o.pos.par_iter().map(|p| m.transform_point3((*p).into()).to_array()).collect();
+            let known = if sl.print.fils.is_empty() { 0 } else { slot.clamp(1, 255) as u8 };
+            let mut p = Part { name, color, hidden: role != Role::Normal, role, plate: cx.plate, slot: known, pos, idx: o.idx.clone(), ..Default::default() };
+            if !o.paint.is_empty() && role == Role::Normal {
+                let plain = color.unwrap_or_else(|| sl.filament(slot));
+                p.color = Some(plain);
+                let at = |c: [u8; 3]| [c[0], c[1], c[2], slot.clamp(1, 255) as u8];
+                p = crate::paint::apply(p, &o.paint, |t| at(o.col.get(t).copied().unwrap_or(plain)), |n| sl.ink(n as u32));
+            } else if !o.col.is_empty() { p = colorize(p, o.col.clone()); }
+            self.out.push(p);
+        }
     }
-    let (mut out, mut total) = (vec![], 0);
+    let mut w = Walk { ms: &models, sl: &sl, total: 0, steps: 0, out: vec![] };
     let s = Affine3A::from_scale(Vec3::splat(main.scale));
-    for it in &main.items { walk(&models, &sl, it, s, Ctx::default(), 0, &mut total, &mut out)?; }
+    let mut seen: HashMap<u32, u32> = HashMap::new();
+    for it in &main.items {
+        let n = seen.entry(it.id).or_default();
+        let plate = sl.place.get(&(it.id, *n)).copied().unwrap_or(0);
+        *n += 1;
+        let from = w.out.len();
+        w.go(it, s, Ctx { plate, ..Default::default() }, 0)?;
+        // Об'єкт не приписано до столу, та він може на нього заходити: тоді належить йому.
+        if let Some(bed) = sl.bed.filter(|_| plate == 0 && !sl.print.plates.is_empty()) {
+            let parts = &mut w.out[from..];
+            let (lo, hi) = parts.iter().filter(|p| p.role == Role::Normal).map(crate::mesh::bounds).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+            let n = plate_at(bed, sl.print.plates.len(), lo.truncate(), hi.truncate());
+            parts.iter_mut().for_each(|p| p.plate = n);
+        }
+    }
     if main.items.is_empty() {
         let mut ids: Vec<_> = main.objs.keys().copied().collect();
         ids.sort();
-        for id in ids {
-            walk(&models, &sl, &Use { path: root.clone(), id, m: Affine3A::IDENTITY }, s, Ctx::default(), 0, &mut total, &mut out)?;
-        }
+        for id in ids { w.go(&Use { path: root.clone(), id, m: Affine3A::IDENTITY }, s, Ctx::default(), 0)?; }
     }
-    Ok(out)
+    let mut out = w.out;
+    // Нефарбовану модель PrusaSlicer з одного філамента лишаємо звичайного кольору.
+    if sl.prusa {
+        let plain = || out.iter().filter(|p| p.role == Role::Normal);
+        let first = plain().next().map(|p| p.slot);
+        if plain().all(|p| Some(p.slot) == first && !p.mapped) { for p in &mut out { if p.color == sl.known(p.slot as u32) { p.color = None; } } }
+    }
+    let mut print = sl.print;
+    print.plates.retain(|k| out.iter().any(|p| p.plate == k.0));
+    print.plates.sort();
+    print.plates.dedup_by_key(|p| p.0);
+    Ok((out, print))
 }
 
 // ---------- AMF ----------
@@ -918,7 +1065,7 @@ fn amf(b: &[u8]) -> Res<Vec<Part>> {
     let mut un = vec![];
     let b = if b.starts_with(b"PK") {
         let mut z = zip::ZipArchive::new(Cursor::new(b)).map_err(|_| "Архів AMF пошкоджений")?;
-        z.by_index(0).map_err(|e| e.to_string())?.read_to_end(&mut un).map_err(|e| e.to_string())?;
+        z.by_index(0).map_err(|e| e.to_string())?.take(4 << 30).read_to_end(&mut un).map_err(|e| e.to_string())?;
         &un[..]
     } else { b };
     let mut out: Vec<Part> = vec![];
@@ -978,8 +1125,10 @@ fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
     }
     // glTF: метри, вісь Y вгору. Переводимо в міліметри і Z вгору.
     let base = Mat4::from_scale(Vec3::splat(1000.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
-    fn node(n: gltf::Node, m: Mat4, bufs: &[Vec<u8>], path: &Path, cache: &mut HashMap<usize, Option<Arc<Texture>>>, depth: u32, out: &mut Vec<Part>) {
-        if depth > 64 { return; }
+    fn node(n: gltf::Node, m: Mat4, bufs: &[Vec<u8>], path: &Path, cache: &mut HashMap<usize, Option<Arc<Texture>>>, depth: u32, steps: &mut u32, out: &mut Vec<Part>) {
+        // Вузли, що посилаються один на одного, множилися б без кінця.
+        *steps += 1;
+        if depth > 64 || *steps > 200_000 { return; }
         let m = m * Mat4::from_cols_array_2d(&n.transform().matrix());
         if let Some(mesh) = n.mesh() {
             for pr in mesh.primitives() {
@@ -1012,14 +1161,14 @@ fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
                     }).clone()
                 });
                 let uv = info.filter(|_| tex.is_some()).and_then(|t| r.read_tex_coords(t.tex_coord())).map(|i| i.into_f32().collect()).unwrap_or_default();
-                out.push(Part { name, color, hidden: false, pos, idx, vcol, uv, tex, base: None });
+                out.push(Part { name, color, pos, idx, vcol, uv, tex, ..Default::default() });
             }
         }
-        for c in n.children() { node(c, m, bufs, path, cache, depth + 1, out); }
+        for c in n.children() { node(c, m, bufs, path, cache, depth + 1, steps, out); }
     }
-    let (mut out, mut cache) = (vec![], HashMap::new());
+    let (mut out, mut cache, mut steps) = (vec![], HashMap::new(), 0);
     if let Some(s) = g.default_scene().or_else(|| g.scenes().next()) {
-        for n in s.nodes() { node(n, base, &bufs, path, &mut cache, 0, &mut out); }
+        for n in s.nodes() { node(n, base, &bufs, path, &mut cache, 0, &mut steps, &mut out); }
     }
     Ok(out)
 }
@@ -1044,5 +1193,80 @@ mod tests {
         assert_eq!(shown([50, 4, 4]), [50, 4, 4]);
         for g in 0..=255u8 { let c = shown([g; 3]); assert!(c[0] == c[1] && c[1] == c[2] && c[0] >= g); }
         assert!(is_dark([30, 30, 30]) && !is_dark([184, 184, 182]));
+    }
+    use super::{load_bytes, Role};
+    use std::io::Write;
+    fn zip(files: &[(&str, String)]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        for (n, t) in files { z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap(); z.write_all(t.as_bytes()).unwrap(); }
+        z.finish().unwrap().into_inner()
+    }
+    fn tetra(id: u32, n: u32, kind: &str) -> String {
+        let v: String = (0..n).flat_map(|k| [[0, 0, 0], [8, 0, 0], [0, 8, 0], [0, 0, 8]].map(|p| format!(r#"<vertex x="{}" y="{}" z="{}"/>"#, p[0] + k * 20, p[1], p[2]))).collect();
+        let t: String = (0..n).flat_map(|k| [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|t| format!(r#"<triangle v1="{}" v2="{}" v3="{}"/>"#, t[0] + k * 4, t[1] + k * 4, t[2] + k * 4))).collect();
+        format!(r#"<object id="{id}" type="{kind}"><mesh><vertices>{v}</vertices><triangles>{t}</triangles></mesh></object>"#)
+    }
+    fn model(objects: &str, items: &str) -> String { format!(r#"<model unit="millimeter"><resources>{objects}</resources><build>{items}</build></model>"#) }
+    #[test]
+    fn bambu_plates_and_roles() {
+        let objects = [tetra(1, 1, "model"), tetra(2, 1, "other"), tetra(3, 1, "other"), tetra(4, 1, "model"), r#"<object id="5"><components><component objectid="1"/><component objectid="2"/><component objectid="3"/></components></object>"#.into()].concat();
+        let part = |id: u32, kind: &str, e: u32| format!(r#"<part id="{id}" subtype="{kind}"><metadata key="name" value="ч{id}"/><metadata key="extruder" value="{e}"/></part>"#);
+        let place = |o: u32, i: u32| format!(r#"<model_instance><metadata key="object_id" value="{o}"/><metadata key="instance_id" value="{i}"/></model_instance>"#);
+        let cfg = format!(r#"<config><object id="5"><metadata key="name" value="Збірка"/><metadata key="extruder" value="2"/>{}{}{}</object><object id="4"><metadata key="name" value="Друга"/><metadata key="extruder" value="3"/></object>
+            <plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Корпуси"/>{}{}</plate><plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value=""/>{}</plate><plate><metadata key="plater_id" value="3"/></plate></config>"#,
+            part(1, "normal_part", 0), part(2, "negative_part", 1), part(3, "support_blocker", 0), place(5, 0), place(4, 1), place(4, 0));
+        let b = zip(&[("3D/3dmodel.model", model(&objects, r#"<item objectid="5"/><item objectid="4"/><item objectid="4"/>"#)), ("Metadata/model_settings.config", cfg),
+            ("Metadata/project_settings.config", r##"{"filament_colour": ["#FF0000", "", "#0000FF"], "filament_type": ["PLA", "PETG", "TPU"]}"##.into())]);
+        let l = load_bytes(&b, "a.3mf".as_ref(), false).unwrap();
+        let got: Vec<_> = l.parts.iter().map(|p| (p.name.as_str(), p.role, p.plate, p.slot, p.hidden)).collect();
+        assert_eq!(got, [("ч1", Role::Normal, 1, 2, false), ("ч2", Role::Negative, 1, 1, true), ("ч3", Role::Blocker, 1, 2, true), ("Друга", Role::Normal, 2, 3, false), ("Друга", Role::Normal, 1, 3, false)]);
+        // Порожній колір не зсуває решту, порожній стіл не показується.
+        assert_eq!((l.print.fils[2].0, l.print.fils[1].1.as_str(), l.print.plates), ([0, 0, 255], "PETG", vec![(1, "Корпуси".into()), (2, String::new())]));
+        assert_eq!(l.parts[3].color, Some([0, 0, 255]));
+    }
+    #[test]
+    fn partly_on_a_plate() {
+        use super::plate_at;
+        use glam::Vec2;
+        // Розміри й місця зі справжнього проєкту на чотири столи 350 x 320.
+        let bed = (Vec2::ZERO, Vec2::new(350.0, 320.0));
+        let at = |x: f32, y: f32, r: f32| plate_at(bed, 4, Vec2::new(x - r, y - r), Vec2::new(x + r, y + r));
+        assert_eq!((at(175.0, 160.0, 20.0), at(603.0, 157.0, 20.0), at(97.0, -233.0, 20.0), at(576.0, -265.0, 20.0)), (1, 2, 3, 4));
+        // Звисає з краю, більший за стіл, лежить між столами, далеко збоку.
+        assert_eq!((at(-10.0, 160.0, 20.0), at(175.0, 160.0, 400.0), at(385.0, 160.0, 20.0), at(-200.0, 900.0, 20.0)), (1, 1, 0, 0));
+        // На двох столах одразу: де більша частина.
+        assert_eq!((at(380.0, 160.0, 60.0), at(400.0, 160.0, 60.0)), (1, 2));
+        let file = |x: i32| {
+            let item = format!(r#"<item objectid="1"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 {x} 5 0"/>"#);
+            let cfg = r#"<config><plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#;
+            let b = zip(&[("3D/3dmodel.model", model(&[tetra(1, 1, "model"), tetra(2, 1, "model")].concat(), &item)), ("Metadata/model_settings.config", cfg.into()),
+                ("Metadata/project_settings.config", r#"{"printable_area": ["0x0", "100x0", "100x100", "0x100"]}"#.into())]);
+            load_bytes(&b, "a.3mf".as_ref(), false).unwrap().parts[1].plate
+        };
+        assert_eq!((file(96), file(-4), file(120), file(-30)), (1, 1, 0, 0));
+    }
+    #[test]
+    fn prusa_volumes() {
+        let vol = |a: u32, b: u32, kind: &str, e: u32| format!(r#"<volume firstid="{a}" lastid="{b}"><metadata type="volume" key="name" value="v{a}"/><metadata type="volume" key="volume_type" value="{kind}"/><metadata type="volume" key="extruder" value="{e}"/></volume>"#);
+        let make = |second: u32| zip(&[("3D/3dmodel.model", model(&tetra(1, 4, "model"), r#"<item objectid="1"/>"#)), ("Metadata/Slic3r_PE.config", "; filament_colour = #FF0000;#00FF00\n; filament_type = PLA;PETG\n".into()),
+            ("Metadata/Slic3r_PE_model.config", format!(r#"<config><object id="1"><metadata type="object" key="extruder" value="1"/>{}{}{}</object></config>"#, vol(0, 3, "ModelPart", 0), vol(4, 7, "NegativeVolume", 2), vol(8, 11, "ModelPart", second)))]);
+        let l = load_bytes(&make(2), "a.3mf".as_ref(), false).unwrap();
+        // Останні трикутники не описані жодною частиною, та не зникають.
+        let got: Vec<_> = l.parts.iter().map(|p| (p.name.as_str(), p.role, p.slot, p.tris(), p.pos.len())).collect();
+        assert_eq!(got, [("a", Role::Normal, 1, 4, 4), ("v0", Role::Normal, 1, 4, 4), ("v4", Role::Negative, 2, 4, 4), ("v8", Role::Normal, 2, 4, 4)]);
+        assert_eq!((l.parts[1].color, l.parts[3].color), (Some([255, 0, 0]), Some([0, 255, 0])));
+        // Один філамент на все: модель лишається звичайного кольору.
+        assert!(load_bytes(&make(1), "a.3mf".as_ref(), false).unwrap().parts.iter().all(|p| p.role != Role::Normal || p.color.is_none()));
+    }
+    #[test]
+    fn nested_nothing_ends() {
+        let mut o = String::from(r#"<object id="1"/>"#);
+        for i in 2..16 { o += &format!(r#"<object id="{i}"><components>{}</components></object>"#, format!(r#"<component objectid="{}"/>"#, i - 1).repeat(10)); }
+        assert!(load_bytes(&zip(&[("3D/3dmodel.model", model(&o, r#"<item objectid="15"/>"#))]), "a.3mf".as_ref(), false).is_err());
+    }
+    #[test]
+    fn looped_gltf_ends() {
+        let t = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[1,1,1]},{"children":[0,0,0]}]}"#;
+        assert!(super::gltf_file(t.as_bytes(), "a.gltf".as_ref()).is_ok_and(|p| p.is_empty()));
     }
 }

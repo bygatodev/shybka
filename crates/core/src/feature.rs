@@ -21,6 +21,8 @@ impl Topo {
         e.par_sort_unstable();
         let mut adj = vec![NONE; idx.len()];
         let mut sharp: HashMap<u32, Vec<u32>> = HashMap::new();
+        let folds = crate::mesh::Folds::new(&pos, &idx);
+        let mut doubt = vec![];
         let mut i = 0;
         while i < e.len() {
             let mut j = i + 1;
@@ -33,10 +35,12 @@ impl Topo {
                 adj[y as usize] = x / 3;
                 let (n, m) = (nrm(x as usize / 3), nrm(y as usize / 3));
                 hard = n.dot(m) < SMOOTH && n != V::ZERO && m != V::ZERO;
+                if hard && !folds.plain((a, b), [x / 3, y / 3]) { doubt.push(((a, b), [x / 3, y / 3])); hard = false; }
             }
             if hard && a != b { sharp.entry(a).or_default().push(b); sharp.entry(b).or_default().push(a); }
             i = j;
         }
+        for (e, t) in doubt { if folds.real(e, t, &adj) { sharp.entry(e.0).or_default().push(e.1); sharp.entry(e.1).or_default().push(e.0); } }
         Topo { pos, idx, adj, sharp }
     }
     fn v(&self, i: u32) -> V { Vec3::from(self.pos[i as usize]).as_dvec3() }

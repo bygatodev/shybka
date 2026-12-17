@@ -9,10 +9,10 @@ struct Px { z: f32, n: Vec3, c: [u8; 3] }
 const EMPTY: Px = Px { z: f32::INFINITY, n: Vec3::ZERO, c: [0; 3] };
 
 /// RGBA зі звичайною (не помноженою) прозорістю, `size` x `size`.
-pub fn render(parts: &[Part], size: usize) -> Vec<u8> {
+pub fn render<P: std::borrow::Borrow<Part>>(parts: &[P], size: usize) -> Vec<u8> {
     let ss = if size <= 300 { 3 } else { 2 };
     let n = size * ss;
-    let list: Vec<&Part> = parts.iter().filter(|p| !p.hidden).collect();
+    let list: Vec<&Part> = parts.iter().map(|p| p.borrow()).filter(|p| !p.hidden).collect();
     let (lo, hi) = list.iter().map(|p| bounds(p)).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
     let (yaw, pitch) = (-0.9f32, 0.60f32);
     let (sy, cy) = yaw.sin_cos();
@@ -62,9 +62,10 @@ pub fn render(parts: &[Part], size: usize) -> Vec<u8> {
                         if u < 0.0 || v < 0.0 || s < 0.0 { continue; }
                         let z = a.z * u + b.z * v + c.z * s;
                         let q = &mut band[(y - y0) * n + x];
-                        if z < q.z {
+                        // На спільній поверхні зверху пізніша частина, як і в програмі.
+                        if z < q.z + 0.01 {
                             let c = uv.as_ref().map_or(col, |(x, k)| { let q = k[0] * u + k[1] * v + k[2] * s; x.at(q.x, q.y) });
-                            *q = Px { z, n: nr, c };
+                            *q = Px { z: z.min(q.z), n: nr, c };
                         }
                     }
                 }
@@ -109,4 +110,19 @@ pub fn render(parts: &[Part], size: usize) -> Vec<u8> {
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn later_part_wins_on_shared_surface() {
+        let quad = |r: f32, turn: f32, color| {
+            let pos = (0..4).map(|i| { let a = turn + i as f32 * std::f32::consts::FRAC_PI_2; [r * a.cos() + 0.37, r * a.sin() - 0.21, 2.013] }).collect();
+            Part { pos, idx: vec![0, 1, 2, 0, 2, 3], color: Some(color), ..Default::default() }
+        };
+        let px = render(&[quad(50.0, 0.1, [0, 0, 250]), quad(30.0, 0.9, [250, 0, 0])], 128);
+        let (red, mixed) = px.chunks_exact(4).filter(|p| p[3] > 0).fold((0, 0), |(r, m), p| (r + (p[0] > 100 && p[2] < 40) as usize, m + (p[0] > 40 && p[2] > 40) as usize));
+        assert!(red > 1000 && mixed < red / 6, "{red} {mixed}");
+    }
 }
