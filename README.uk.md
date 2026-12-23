@@ -1,7 +1,10 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Шибка</h1>
 <p align="center">Швидкий і простий переглядач 3D-моделей для Windows, Linux, Mac, Android, iPhone та iPad.<br><a href="README.md">In English</a></p>
-<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Шибку для Windows"></a><br><a href="#встановлення">Linux, Mac, Android, iPhone та iPad</a> · <a href="https://github.com/bygatodev/shybka/releases">Що нового та всі версії</a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Шибку для Windows"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.uk.png" width="240" alt="Завантажити: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.uk.png" width="240" alt="Завантажити: Linux AppImage"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.uk.png" width="240" alt="Завантажити: Mac Apple silicon"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.uk.png" width="240" alt="Завантажити: Mac Intel"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.uk.png" width="240" alt="Завантажити: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.uk.png" width="240" alt="Завантажити: iPhone, iPad"></a></p>
+<p align="center"><a href="#встановлення">Як встановити</a> · <a href="https://github.com/bygatodev/shybka/releases">Що нового та всі версії</a></p>
 
 ![Шибка з відкритою моделлю](docs/main.uk.png)
 
@@ -53,13 +56,13 @@
 
 | Система | Файл | Як |
 | --- | --- | --- |
-| Windows 10, 11 | `Shybka-setup.exe` | Запустіть. Права адміністратора не потрібні |
-| Ubuntu, Debian, Mint | `shybka_…_amd64.deb` | `sudo apt install ./shybka_*_amd64.deb` |
-| Інші Linux | `Shybka-…-x86_64.AppImage` | `chmod +x`, далі відкрити |
-| Mac з Apple silicon (M1 і новіші) | `Shybka-…-mac-apple-silicon.dmg` | Перетягніть Шибку в Applications, далі див. нижче |
-| Mac з Intel | `Shybka-…-mac-intel.dmg` | Так само |
-| Android 8 і новіший, 64 біти | `Shybka-….apk` | Відкрийте файл і дозвольте встановлення |
-| iPhone, iPad (iOS 14 і новіша) | `Shybka-….ipa` | Через AltStore, SideStore або Sideloadly, див. нижче |
+| Windows 10, 11 | [Shybka-setup.exe](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe) | Запустіть. Права адміністратора не потрібні |
+| Ubuntu, Debian, Mint | [shybka_amd64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb) | `sudo apt install ./shybka_amd64.deb` |
+| Інші Linux | [Shybka-x86_64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage) | `chmod +x`, далі відкрити |
+| Mac з Apple silicon (M1 і новіші) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Перетягніть Шибку в Applications, далі див. нижче |
+| Mac з Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | Так само |
+| Android 8 і новіший, 64 біти | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Відкрийте файл і дозвольте встановлення |
+| iPhone, iPad (iOS 14 і новіша) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Через AltStore, SideStore або Sideloadly, див. нижче |
 
 Програма поки не має платних сертифікатів, тож кожна система обережна по-своєму:
 

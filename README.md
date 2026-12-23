@@ -1,7 +1,10 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Shybka</h1>
 <p align="center">A fast, simple 3D model viewer for Windows, Linux, Mac, Android, iPhone and iPad.<br><a href="README.uk.md">Українською</a></p>
-<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.png" width="380" alt="Download Shybka for Windows"></a><br><a href="#install">Linux, Mac, Android, iPhone and iPad</a> · <a href="https://github.com/bygatodev/shybka/releases">What's new and all versions</a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe"><img src="docs/download.png" width="380" alt="Download Shybka for Windows"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.png" width="240" alt="Download: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.png" width="240" alt="Download: Linux AppImage"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.png" width="240" alt="Download: Mac Apple silicon"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.png" width="240" alt="Download: Mac Intel"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.png" width="240" alt="Download: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.png" width="240" alt="Download: iPhone, iPad"></a></p>
+<p align="center"><a href="#install">How to install</a> · <a href="https://github.com/bygatodev/shybka/releases">What's new and all versions</a></p>
 
 ![Shybka with a model open](docs/main.png)
 
@@ -54,13 +57,13 @@ All files are in the [latest release](https://github.com/bygatodev/shybka/releas
 
 | System | File | How |
 | --- | --- | --- |
-| Windows 10, 11 | `Shybka-setup.exe` | Run it. Administrator rights are not needed |
-| Ubuntu, Debian, Mint | `shybka_…_amd64.deb` | `sudo apt install ./shybka_*_amd64.deb` |
-| Other Linux | `Shybka-…-x86_64.AppImage` | `chmod +x`, then open |
-| Mac, Apple silicon (M1 and newer) | `Shybka-…-mac-apple-silicon.dmg` | Drag Shybka to Applications, then see below |
-| Mac, Intel | `Shybka-…-mac-intel.dmg` | The same |
-| Android 8 and newer, 64-bit | `Shybka-….apk` | Open the file and allow the installation |
-| iPhone, iPad (iOS 14 and newer) | `Shybka-….ipa` | Install with AltStore, SideStore or Sideloadly, see below |
+| Windows 10, 11 | [Shybka-setup.exe](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe) | Run it. Administrator rights are not needed |
+| Ubuntu, Debian, Mint | [shybka_amd64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb) | `sudo apt install ./shybka_amd64.deb` |
+| Other Linux | [Shybka-x86_64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage) | `chmod +x`, then open |
+| Mac, Apple silicon (M1 and newer) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Drag Shybka to Applications, then see below |
+| Mac, Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | The same |
+| Android 8 and newer, 64-bit | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Open the file and allow the installation |
+| iPhone, iPad (iOS 14 and newer) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Install with AltStore, SideStore or Sideloadly, see below |
 
 The program is not signed with paid certificates yet, so each system is careful in its own way:
 
