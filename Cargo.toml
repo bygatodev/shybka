@@ -1,14 +1,20 @@
 [workspace]
 members = ["crates/core", "crates/cad", "crates/thumb", "crates/fix"]
-exclude = ["vendor/eframe", "crates/setup"]
+exclude = ["vendor/eframe", "crates/setup", "crates/key", "android", "ios"]
 
 [package]
 name = "shybka"
-version = "0.9.1"
+version = "0.9.9"
 edition = "2021"
 description = "Швидкий переглядач 3D-моделей"
 authors = ["gato"]
 license = "Apache-2.0"
+
+[features]
+# Мобільний інтерфейс. На комп'ютері потрібен лише для перевірки: `cargo run --features mobile`.
+mobile = []
+# Вмикає лише `ios/Cargo.toml`.
+ios = []
 
 [dependencies]
 ed25519-compact = { version = "2", default-features = false, features = ["std"] }
@@ -24,6 +30,9 @@ shybka-preview = { path = "crates/fix" }
 windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Networking_WinHttp"] }
 winreg = "0.55"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

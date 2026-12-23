@@ -18,9 +18,9 @@ fn library() -> Option<&'static Library> {
     LIB.get_or_init(|| {
         let dir = DIR.get().cloned().or_else(|| Some(std::env::current_exe().ok()?.parent()?.to_path_buf()))?;
         let name = libloading::library_filename("shybka_cad");
-        // Друга тека - для прикладів cargo.
+        // Друга тека - для прикладів cargo. На Mac бібліотеки програми лежать у Contents/Frameworks.
         // SAFETY: власна бібліотека з теки програми, за повним шляхом.
-        [dir.join(&name), dir.parent()?.join(&name)].iter().filter(|p| p.is_file()).find_map(|p| unsafe { Library::new(p) }.ok())
+        [dir.join(&name), dir.parent()?.join(&name), dir.parent()?.join("Frameworks").join(&name)].iter().filter(|p| p.is_file()).find_map(|p| unsafe { Library::new(p) }.ok())
     }).as_ref()
 }
 
@@ -38,7 +38,8 @@ unsafe extern "C" fn part(ctx: *mut c_void, name: *const u8, nl: usize, color: u
 unsafe extern "C" fn fail(ctx: *mut c_void, s: *const u8, n: usize) { (*(ctx as *mut Out)).err = String::from_utf8_lossy(&list(s, n)).into_owned(); }
 
 pub fn load(data: &[u8], ext: &str, stem: &str) -> Result<Loaded, String> {
-    let lib = library().ok_or("Для CAD-форматів потрібен файл shybka_cad.dll у теці програми")?;
+    if cfg!(any(target_os = "android", target_os = "ios")) { return Err("CAD-файли відкриватиме окрема програма «Шибка КАД»".into()); }
+    let lib = library().ok_or("Для CAD-форматів потрібна бібліотека shybka_cad поруч із програмою")?;
     let mut out = Out::default();
     // SAFETY: підпис функції перевірено під час збірки самої бібліотеки (`const _: Entry`).
     let n = unsafe {

@@ -1,0 +1,39 @@
+# Шибка для Android: той самий код із ../src, але з мобільним інтерфейсом (`src/phone.rs`) і без CAD.
+[workspace]
+
+[package]
+name = "shybka-android"
+version = "0.9.9"
+edition = "2021"
+authors = ["gato"]
+license = "Apache-2.0"
+
+[lib]
+name = "shybka"
+path = "../src/main.rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["mobile"]
+mobile = []
+ios = []
+
+[dependencies]
+shybka-core = { path = "../crates/core" }
+eframe = { version = "0.33", default-features = false, features = ["glow", "android-native-activity"] }
+egui = { version = "0.33", default-features = false }
+glam = "0.30"
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+jni = "0.21"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+log = "0.4"
+android_logger = { version = "0.15", default-features = false }
+
+[patch.crates-io]
+eframe = { path = "../vendor/eframe" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+strip = true

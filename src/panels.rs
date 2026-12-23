@@ -18,7 +18,9 @@ impl Previews {
     pub fn from(code: i32) -> Self { match code { 0 | 10 => Self::Good, 20 => Self::Bad, 30 => Self::Off, 40 => Self::Absent, _ => Self::Unknown } }
 }
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const W: f32 = 296.0;
+const W: f32 = 352.0;
+/// Ширина перемикача в рядку налаштувань.
+const PICK: f32 = 222.0;
 fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 
 fn bold(z: f32) -> FontId { FontId::new(z, FontFamily::Name("b".into())) }
@@ -130,6 +132,16 @@ impl App {
             return;
         }
         let Some(d) = &self.doc else { return };
+        #[cfg(feature = "mobile")]
+        {
+            let (name, how, tx) = (d.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), self.phone.how, self.tx.clone());
+            std::thread::spawn(move || {
+                let Some(f) = droid::out(&format!("{name}.png")) else { return };
+                let res = export::png(w as u32, h as u32, &px).ok_or_else(|| "PNG".to_string()).and_then(|b| std::fs::write(&f, b).map_err(|e| e.to_string()));
+                match res { Ok(()) => droid::send(&f, how), Err(e) => post(&tx, Msg::Note(tf("Не вдалося зберегти: {}", &[&e]), true)) }
+            });
+            return;
+        }
         let (dir, name, tx) = (d.path.parent().map(Path::to_path_buf), d.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), self.tx.clone());
         std::thread::spawn(move || {
             let mut f = rfd::FileDialog::new().set_title(tr("Зберегти скріншот")).add_filter("PNG", &["png"]).set_file_name(format!("{name}.png"));
@@ -245,6 +257,7 @@ impl App {
         } else if !asked && self.previews == Previews::Bad { self.say(tr("Прев'ю у Провіднику не працюють. Полагодити можна в налаштуваннях").into(), true); }
     }
 
+    pub fn set_pivot(&mut self, n: usize) { (self.pivot, self.pin) = (n as u8, None); save_setting("pivot", &n.to_string()); }
     pub fn settings(&mut self, ctx: &egui::Context) {
         let p = self.pal();
         let alert = if self.previews == Previews::Bad { Some(p.warn) } else { self.fresh.as_ref().map(|_| YELLOW) };
@@ -268,35 +281,42 @@ impl App {
 
             // Нова версія - угорі, щоб її не шукати. Решту часу оновлення внизу.
             if self.fresh.is_some() { self.updates(ui); line(ui); }
-            self.head(ui, tr("Якість"));
-            if let Some(q) = self.stops(ui) { self.quality = q; save_setting("quality", &q.to_string()); self.ren.lock().unwrap().set_quality(q); }
-            self.note(ui, tr(["Рух найплавніший, важкі моделі на ходу простіші", "Програма сама підлаштовується під комп'ютер", "Модель завжди повна, навіть якщо рух смикається"][self.quality as usize]));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if let Some(n) = self.pick_row(ui, tr("Тема"), &[tr("Темна"), tr("Нічна"), tr("Світла")], self.theme.index()) { self.set_theme(ctx, n); }
+            if let Some(n) = self.pick_row(ui, tr("Проєкція"), &[tr("Перспектива"), tr("Паралельна")], self.cam.ortho as usize) { self.set_ortho(n == 1); }
+            if let Some(n) = self.pick_row(ui, tr("При відкритті"), &[tr("Кнопки"), tr("Лише модель")], self.clean as usize) {
+                self.set_clean(n == 1);
+                if n == 1 { self.say(tr("Панелі з'являться, коли підвести курсор до краю вікна").into(), false); }
+            }
+            if self.switch_row(ui, tr("Сітка на підлозі"), self.grid) { self.set_grid(!self.grid); }
             line(ui);
-
-            self.head(ui, tr("Відеокарта"));
+            if let Some(n) = self.pick_row(ui, tr("Якість"), &[tr("Швидко"), tr("Баланс"), tr("Якісно")], self.quality as usize) { self.quality = n as u8; save_setting("quality", &n.to_string()); self.ren.lock().unwrap().set_quality(n as u8); }
+            if let Some(n) = self.pick_row(ui, tr("Центр обертання"), &[tr("Звичайно"), tr("Модель"), tr("Курсор")], self.pivot as usize) { self.set_pivot(n); }
+            if let Some(n) = self.pick_row(ui, tr("Миша"), &[tr("Звичайна"), tr("Навпаки")], self.swap as usize) {
+                self.swap = n == 1;
+                save_setting("mouse", if self.swap { "swap" } else { "normal" });
+                self.say(tr(if self.swap { "Ліва кнопка пересуває, права обертає" } else { "Ліва кнопка обертає, середня пересуває" }).into(), false);
+            }
             let card = { let r = self.ren.lock().unwrap(); r.card.split("/PCIe").next().unwrap_or_default().to_string() };
             match self.gpus.clone() {
                 Some((low, high)) if !high.is_empty() => {
-                    if let Some(n) = self.segments(ui, "gpu", vec2(W, 30.0), &[tr("Авто"), tr("Вбудована"), tr("Окрема")], self.gpu as usize) { self.gpu = n as u8; sys::set_gpu(self.gpu); }
-                    self.note(ui, match self.gpu { 1 => &low, 2 => &high, _ => tr("Вирішує Windows") });
+                    if let Some(n) = self.pick_row(ui, tr("Відеокарта"), &[tr("Авто"), tr("Вбудована"), tr("Окрема")], self.gpu as usize) { self.gpu = n as u8; sys::set_gpu(self.gpu); }
                     if self.gpu != self.gpu_start {
+                        self.side_note(ui, match self.gpu { 1 => &low, 2 => &high, _ => tr("Вирішує Windows") });
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(W - 118.0, 28.0), Sense::hover());
                             ui.painter().with_clip_rect(r).text(r.left_center(), Align2::LEFT_CENTER, tr("Зміниться після перезапуску"), FontId::proportional(12.0), p.dim);
                             ui.spacing_mut().item_spacing.x = 0.0;
                             if self.action(ui, tr("Перезапустити"), 110.0, true) && sys::restart(self.current.as_deref()) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                         });
-                    } else { self.note(ui, &tf("Зараз: {}", &[&card])); }
+                    } else { self.side_note(ui, &tf("Зараз: {}", &[&card])); }
                 }
-                Some(_) => self.note(ui, &card),
-                None => self.note(ui, tr("Шукаю…")),
+                Some(_) => self.word_row(ui, tr("Відеокарта"), &card, p.dim),
+                None => self.word_row(ui, tr("Відеокарта"), tr("Шукаю…"), p.dim),
             }
-            line(ui);
-
-            self.head(ui, tr("Мова"));
             const LANGS: [&str; 3] = ["auto", "uk", "en"];
             let now = LANGS.iter().position(|l| *l == setting("lang")).unwrap_or(0);
-            if let Some(n) = self.segments(ui, "lang", vec2(W, 30.0), &[tr("Авто"), "Українська", "English"], now) {
+            if let Some(n) = self.pick_row(ui, tr("Мова"), &[tr("Авто"), "Українська", "English"], now) {
                 save_setting("lang", LANGS[n]);
                 lang::set(LANGS[n]);
                 self.retitle(ctx);
@@ -308,9 +328,7 @@ impl App {
                     Previews::Busy => ("Перевіряю…", p.dim), Previews::Fixing => ("Лагоджу…", p.dim), Previews::Good => ("Працюють", p.text),
                     Previews::Off => ("Вимкнені у Windows", p.warn), Previews::Absent => ("Вимкнені", p.dim), _ => ("Не працюють", p.warn),
                 };
-                let (r, _) = ui.allocate_exact_size(vec2(W, 20.0), Sense::hover());
-                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, tr("Прев'ю у Провіднику"), bold(13.5), p.text);
-                ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, tr(text), FontId::proportional(13.0), col);
+                self.word_row(ui, tr("Прев'ю у Провіднику"), tr(text), col);
                 match self.previews {
                     Previews::Bad | Previews::Off => if self.action(ui, tr(if self.previews == Previews::Off { "Увімкнути" } else { "Полагодити" }), W, true) { self.previews = Previews::Confirm; },
                     Previews::Confirm => {
@@ -326,7 +344,7 @@ impl App {
                 }
             }
             line(ui);
-            if self.fresh.is_none() { self.updates(ui); line(ui); }
+            if self.fresh.is_none() && update::supported() { return self.updates(ui); }
             // Номер версії відкриває «Що нового».
             let (r, resp) = ui.allocate_exact_size(vec2(W, 16.0), Sense::click());
             ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Shybka {VERSION}  ·  by gato"), FontId::proportional(12.5), if resp.hovered() { p.text } else { p.dim });
@@ -346,6 +364,7 @@ impl App {
     }
     /// Не частіше ніж раз на день і лише коли модель уже на екрані.
     pub fn updates_at_start(&mut self) {
+        if !update::supported() { return; }
         std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(20)); update::tidy(); });
         // Знайдене раніше пам'ятаємо без нового запиту.
         self.fresh = update::newer(&setting("update_found"));
@@ -376,27 +395,23 @@ impl App {
     }
     fn updates(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
-        let (text, col) = match &self.upd {
-            State::Checking => (tr("Перевіряю…"), p.dim),
-            State::Latest => (tr("Найновіша версія"), p.text),
-            _ => ("", p.dim),
-        };
-        let (r, _) = ui.allocate_exact_size(vec2(W, 20.0), Sense::hover());
-        let title = self.fresh.as_ref().map_or_else(|| tr("Оновлення").to_string(), |i| tf("Нова версія {}", &[&i.version]));
-        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, title, bold(13.5), p.text);
-        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, FontId::proportional(13.0), col);
-        if let State::Failed(e) = self.upd { ui.add(egui::Label::new(RichText::new(tr(e)).size(12.0).color(p.warn)).wrap()); }
         let Some(i) = self.fresh.clone() else {
-            let (r, resp) = ui.allocate_exact_size(vec2(W, 24.0), Sense::click());
-            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, tr("Перевіряти раз на день"), FontId::proportional(12.5), p.dim);
-            let s = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(32.0, 18.0));
-            ui.painter().rect_filled(s, 9.0, if self.auto { YELLOW } else { p.border });
-            ui.painter().circle_filled(pos2(if self.auto { s.right() - 9.0 } else { s.left() + 9.0 }, s.center().y), 6.0, if self.auto { ON_YELLOW } else { p.text });
-            if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-            if resp.clicked() { self.auto ^= true; save_setting("updates", if self.auto { "on" } else { "off" }); }
-            if self.upd != State::Checking && self.action(ui, tr("Перевірити зараз"), W, false) { self.check_updates(true, 0); }
+            if self.switch_row(ui, tr("Перевіряти оновлення"), self.auto) { self.auto ^= true; save_setting("updates", if self.auto { "on" } else { "off" }); }
+            if let State::Failed(e) = self.upd { ui.add(egui::Label::new(RichText::new(tr(e)).size(12.0).color(p.warn)).wrap()); }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Номер версії відкриває «Що нового».
+                let (r, resp) = ui.allocate_exact_size(vec2(W - 108.0, 28.0), Sense::click());
+                let state = match self.upd { State::Checking => tr("Перевіряю…"), State::Latest => tr("Найновіша версія"), _ => "by gato" };
+                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, format!("Shybka {VERSION}  ·  {state}"), FontId::proportional(12.5), if resp.hovered() { p.text } else { p.dim });
+                if resp.on_hover_text(tr("Що нового")).clicked() { self.menu = Menu::News; }
+                if self.action(ui, tr("Перевірити"), 100.0, false) && self.upd != State::Checking { self.check_updates(true, 0); }
+            });
             return;
         };
+        let (r, _) = ui.allocate_exact_size(vec2(W, 20.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, tf("Нова версія {}", &[&i.version]), bold(13.5), p.text);
+        if let State::Failed(e) = self.upd { ui.add(egui::Label::new(RichText::new(tr(e)).size(12.0).color(p.warn)).wrap()); }
         for n in i.notes().iter().take(4) { ui.add(egui::Label::new(RichText::new(format!("• {n}")).size(12.0).color(p.dim)).wrap()); }
         if let State::Loading(t) = self.upd {
             let (r, _) = ui.allocate_exact_size(vec2(W, 28.0), Sense::hover());
@@ -430,7 +445,37 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn head(&self, ui: &mut egui::Ui, text: &str) { ui.label(RichText::new(text).font(bold(13.5)).color(self.pal().text)); }
+    /// Рядок налаштувань: назва ліворуч, вибір праворуч.
+    fn pick_row(&self, ui: &mut egui::Ui, text: &str, names: &[&str], now: usize) -> Option<usize> {
+        let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.0), self.pal().text);
+        self.segments_at(ui, text, Rect::from_min_max(pos2(r.right() - PICK, r.top() + 2.0), pos2(r.right(), r.bottom() - 2.0)), names, now)
+    }
+    fn word_row(&self, ui: &mut egui::Ui, text: &str, value: &str, col: Color32) {
+        let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.0), self.pal().text);
+        let g = egui::WidgetText::from(RichText::new(value).size(13.0).color(col)).into_galley(ui, Some(egui::TextWrapMode::Truncate), PICK, egui::TextStyle::Body);
+        ui.painter().galley(pos2(r.right() - g.size().x, r.center().y - g.size().y * 0.5), g, col);
+    }
+    fn side_note(&self, ui: &mut egui::Ui, text: &str) {
+        let (r, _) = ui.allocate_exact_size(vec2(W, 15.0), Sense::hover());
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, FontId::proportional(12.0), self.pal().dim);
+    }
+    fn switch_row(&self, ui: &mut egui::Ui, text: &str, on: bool) -> bool {
+        let p = self.pal();
+        let (r, resp) = ui.allocate_exact_size(vec2(W, 34.0), Sense::click());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.0), p.text);
+        self.knob(ui, pos2(r.right() - 17.0, r.center().y), 1.0, on);
+        if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        resp.clicked()
+    }
+    /// Перемикач «увімкнено - вимкнено».
+    pub fn knob(&self, ui: &egui::Ui, at: Pos2, k: f32, on: bool) {
+        let p = self.pal();
+        let s = Rect::from_center_size(at, vec2(34.0, 18.0) * k);
+        ui.painter().rect_filled(s, 9.0 * k, if on { YELLOW } else { p.border });
+        ui.painter().circle_filled(pos2(if on { s.right() - 9.0 * k } else { s.left() + 9.0 * k }, at.y), 6.0 * k, if on { ON_YELLOW } else { p.text });
+    }
     fn note(&self, ui: &mut egui::Ui, text: &str) {
         ui.set_max_width(W);
         ui.add(egui::Label::new(RichText::new(msg(text)).size(12.0).color(self.pal().dim)).wrap());
@@ -445,10 +490,13 @@ impl App {
     }
     /// Вибір одного з кількох рівних варіантів.
     pub fn segments(&self, ui: &mut egui::Ui, id: &str, size: Vec2, names: &[&str], now: usize) -> Option<usize> {
-        let p = self.pal();
         let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+        self.segments_at(ui, id, r, names, now)
+    }
+    pub fn segments_at(&self, ui: &egui::Ui, id: &str, r: Rect, names: &[&str], now: usize) -> Option<usize> {
+        let p = self.pal();
         ui.painter().rect_filled(r, 7.0, p.hover);
-        let w = size.x / names.len() as f32;
+        let w = r.width() / names.len() as f32;
         let mut out = None;
         for (i, n) in names.iter().enumerate() {
             let q = Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w, r.height()));
@@ -458,26 +506,5 @@ impl App {
             if resp.clicked() && i != now { out = Some(i); }
         }
         out
-    }
-    /// Повзунок якості з трьома положеннями.
-    fn stops(&self, ui: &mut egui::Ui) -> Option<u8> {
-        let p = self.pal();
-        let (r, resp) = ui.allocate_exact_size(vec2(W, 42.0), Sense::click_and_drag());
-        let y = r.top() + 12.0;
-        let x = |i: u8| r.left() + 9.0 + (W - 18.0) * 0.5 * i as f32;
-        let pa = ui.painter();
-        let track = |a: f32, b: f32, col| pa.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(4.0_f32, col));
-        track(x(0), x(2), p.border);
-        track(x(0), x(self.quality), YELLOW);
-        for i in 0..3 { pa.circle_filled(pos2(x(i), y), 4.0, if i <= self.quality { YELLOW } else { p.border }); }
-        pa.circle(pos2(x(self.quality), y), if resp.hovered() || resp.dragged() { 9.0 } else { 8.0 }, YELLOW, Stroke::new(2.5_f32, p.panel));
-        for (i, (n, a)) in [("Продуктивність", Align2::LEFT_CENTER), ("Баланс", Align2::CENTER_CENTER), ("Якість", Align2::RIGHT_CENTER)].into_iter().enumerate() {
-            let on = i == self.quality as usize;
-            pa.text(pos2([r.left(), r.center().x, r.right()][i], r.top() + 33.0), a, tr(n), if on { bold(12.5) } else { FontId::proportional(12.5) }, if on { p.text } else { p.dim });
-        }
-        if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-        let m = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged())?;
-        let q = (((m.x - x(0)) / (x(2) - x(0)) * 2.0).round().clamp(0.0, 2.0)) as u8;
-        (q != self.quality).then_some(q)
     }
 }

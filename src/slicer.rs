@@ -42,7 +42,10 @@ impl Slicer {
         Slicer { name, exe, step: true, own: true }
     }
     pub fn open(&self, file: &Path) -> Result<(), String> {
-        let mut c = std::process::Command::new(&self.exe);
+        // На Mac програма - це тека, її відкриває система.
+        let app = self.exe.extension().is_some_and(|e| e == "app");
+        let mut c = std::process::Command::new(if app { Path::new("/usr/bin/open") } else { &self.exe });
+        if app { c.arg("-a").arg(&self.exe); }
         c.arg(file);
         if let Some(d) = self.exe.parent().filter(|d| d.is_absolute()) { c.current_dir(d); }
         c.spawn().map(|_| ()).map_err(|e| format!("{}: {e}", crate::lang::tf("Не вдалося запустити {}", &[&self.name])))
@@ -93,15 +96,29 @@ impl Found {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for p in rd.flatten().map(|e| e.path()) {
             let exe = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || !cfg!(windows);
-            let Some(stem) = p.file_stem().filter(|_| exe).map(|s| plain(&s.to_string_lossy())) else { continue };
+            #[cfg(windows)]
+            let stem = p.file_stem().filter(|_| exe).map(|s| plain(&s.to_string_lossy()));
+            #[cfg(not(windows))]
+            let stem = p.file_name().filter(|_| exe).map(|s| linux_name(&s.to_string_lossy()));
+            let Some(stem) = stem else { continue };
             for &i in only {
                 let k = &KNOWN[i];
-                if k.2.contains(&stem.as_str()) && p.is_file() && self.seen.insert(p.to_string_lossy().to_lowercase()) {
+                if k.2.contains(&stem.as_str()) && (p.is_file() || p.extension().is_some_and(|e| e == "app")) && self.seen.insert(p.to_string_lossy().to_lowercase()) {
                     self.list.push((i, Slicer { name: k.0.into(), exe: p.clone(), step: k.3, own: false }));
                 }
             }
         }
     }
+}
+/// Як програма зветься насправді: `com.prusa3d.PrusaSlicer` із Flatpak, `OrcaSlicer_Linux_V2.3.AppImage`, `prusa-slicer`.
+#[cfg(not(windows))]
+fn linux_name(file: &str) -> String {
+    if let Some(s) = file.strip_suffix(".exe").or(file.strip_suffix(".app")) { return plain(s); }
+    if let Some(s) = file.strip_suffix(".AppImage") {
+        let n = plain(s);
+        return KNOWN.iter().flat_map(|k| k.2).filter(|k| n.starts_with(**k)).max_by_key(|k| k.len()).map_or(n, |k| k.to_string());
+    }
+    plain(if file.matches('.').count() >= 2 { file.rsplit('.').next().unwrap_or(file) } else { file })
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 fn matching(name: &str) -> Vec<usize> {
@@ -146,7 +163,20 @@ pub fn find() -> Vec<Slicer> {
     #[cfg(not(windows))]
     {
         let all: Vec<usize> = (0..KNOWN.len()).collect();
-        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) { f.dir(&d, &all); }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let own = ["Applications", ".local/bin", ".local/share/flatpak/exports/bin", "Downloads", "AppImages"].into_iter().filter_map(|d| Some(home.as_ref()?.join(d)));
+        let shared = ["/var/lib/flatpak/exports/bin", "/snap/bin", "/opt"].into_iter().map(PathBuf::from);
+        // /bin часто лише посилання на /usr/bin.
+        let mut seen = HashSet::new();
+        // На Mac програми лежать у /Applications, інколи в теці всередині.
+        #[cfg(target_os = "macos")]
+        for r in [Some(PathBuf::from("/Applications")), home.as_ref().map(|h| h.join("Applications"))].into_iter().flatten() {
+            f.dir(&r, &all);
+            for d in std::fs::read_dir(&r).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.extension().is_none()) { f.dir(&d, &all); }
+        }
+        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).chain(own).chain(shared) {
+            if seen.insert(std::fs::canonicalize(&d).unwrap_or(d.clone())) { f.dir(&d, &all); }
+        }
     }
     f.list.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.exe.cmp(&a.1.exe)));
     let mut out: Vec<Slicer> = f.list.into_iter().map(|x| x.1).collect();
@@ -163,6 +193,12 @@ pub fn find() -> Vec<Slicer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_names() {
+        for (f, n) in [("com.prusa3d.PrusaSlicer", "prusaslicer"), ("com.bambulab.BambuStudio", "bambustudio"), ("OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.3.1.AppImage", "orcaslicer"),
+            ("Bambu_Studio_ubuntu-24.04_PR-8834.AppImage", "bambustudio"), ("UltiMaker-Cura-5.10.0-linux-X64.AppImage", "ultimakercura"), ("prusa-slicer", "prusaslicer"), ("cura", "cura"), ("BambuStudio.app", "bambustudio"), ("UltiMaker Cura.app", "ultimakercura")] { assert_eq!(linux_name(f), n); }
+    }
     #[test]
     fn names() {
         let d = std::env::temp_dir().join("shybka-slicers");

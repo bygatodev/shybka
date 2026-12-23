@@ -1,10 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Телефону не потрібні вікна й меню комп'ютера, але код спільний.
+#![cfg_attr(feature = "mobile", allow(dead_code, unused_imports, unused_variables, unreachable_code))]
 mod camera;
+#[cfg(feature = "mobile")]
+mod droid;
 mod gl;
 mod icons;
 mod lang;
+#[cfg(target_os = "macos")]
+mod mac;
 mod news;
+#[cfg(any(target_os = "android", feature = "ios"))]
+#[path = "nodialog.rs"]
+mod rfd;
 mod panels;
+#[cfg(feature = "mobile")]
+mod phone;
 mod recent;
 mod slicebar;
 mod slicer;
@@ -47,8 +58,8 @@ const ON_YELLOW: Color32 = c(26, 24, 16);
 #[derive(Clone, Copy, PartialEq)]
 enum Theme { Dark, Night, Light }
 impl Theme {
-    const ALL: [(Theme, &'static str, Icon); 3] = [(Theme::Dark, "Темна", Icon::Dark), (Theme::Night, "Нічна", Icon::Night), (Theme::Light, "Світла", Icon::Light)];
     const SMALL: [&'static str; 3] = ["темна", "нічна", "світла"];
+    const ALL: [(Theme, &'static str, Icon); 3] = [(Theme::Dark, "Темна", Icon::Dark), (Theme::Night, "Нічна", Icon::Night), (Theme::Light, "Світла", Icon::Light)];
     fn index(self) -> usize { Self::ALL.iter().position(|t| t.0 == self).unwrap_or(0) }
     fn load() -> Theme {
         let s = setting("theme");
@@ -61,14 +72,19 @@ fn setting_file(name: &str) -> Option<PathBuf> {
     Some(dir.join("Shybka").join(format!("{name}.txt")))
 }
 fn setting(name: &str) -> String { setting_file(name).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().trim().to_string() }
-fn path_list(name: &str) -> Vec<PathBuf> { setting(name).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect() }
+fn path_list(name: &str) -> Vec<PathBuf> {
+    let all = setting(name).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect::<Vec<_>>();
+    #[cfg(feature = "ios")]
+    let all = all.into_iter().map(droid::rebase).collect();
+    all
+}
 fn save_paths(name: &str, v: &[PathBuf]) { save_setting(name, &v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n")); }
 /// Шукає слайсери й додає програми, вказані вручну. `asked` - користувач сам попросив пошук.
 fn find_apps(tx: &Sender<Msg>, asked: bool) {
     let tx = tx.clone();
     std::thread::spawn(move || {
         let mut list = slicer::find();
-        for p in path_list("apps") { if p.is_file() && !list.iter().any(|s| s.exe == p) { list.push(Slicer::custom(p)); } }
+        for p in path_list("apps") { if p.exists() && !list.iter().any(|s| s.exe == p) { list.push(Slicer::custom(p)); } }
         let exes: Vec<PathBuf> = list.iter().map(|s| s.exe.clone()).collect();
         post(&tx, Msg::Slicers(list, asked));
         for p in exes { if let Some(i) = slicer::icon(&p) { post(&tx, Msg::Icon(p, i)); } }
@@ -113,6 +129,12 @@ enum Msg {
     /// Файл моделі змінила інша програма.
     Changed { gen: u64 },
     Note(String, bool),
+    /// Android копіює вибраний файл; `None` - не вийшло.
+    #[cfg(feature = "mobile")]
+    Coming(Option<String>),
+    /// Модель закрито: відеопам'ять можна звільнити.
+    #[cfg(feature = "mobile")]
+    Closed,
     Gpus((String, String)),
     Previews(i32, bool),
     /// Відповідь про нову версію; друге - чи питала сама людина.
@@ -203,6 +225,8 @@ fn start(tx: &Sender<Msg>, path: PathBuf, note: bool) {
         files.sort_by_cached_key(|p| natural(&fname(p)));
         post(&tx, Msg::Folder { gen, files: files.clone() });
         let note = note && !parts.is_empty() && !stale() && recent::remember(&path);
+        #[cfg(feature = "mobile")]
+        droid::tidy(&path);
         // Сітка для прев'ю - та сама, що вже на екрані: зайвої пам'яті не треба.
         let mut done = vec![];
         // Багато дрібних тіл разом теж важкі, тож спрощуємо їх відносно всієї сцени.
@@ -279,19 +303,38 @@ struct App {
     doc: Option<Doc>, error: Option<(String, String)>, loading: Option<String>,
     files: Vec<PathBuf>, current: Option<PathBuf>,
     cam: Camera, anim: Option<(Camera, Camera, f64)>,
-    mode: Mode, theme: Theme, gray: bool, grid: bool, y_up: bool, panel: bool,
+    mode: Mode, theme: Theme, gray: bool, grid: bool, y_up: bool, /// Відкривати лише модель: панелі з'являються, коли курсор біля краю.
+    clean: bool, /// Ліва кнопка пересуває, права обертає.
+    swap: bool, panel: bool,
     section: Option<Section>, measuring: bool, full: bool,
     topo: HashMap<usize, Arc<Topo>>, topo_asked: HashSet<usize>,
     hover: Option<Pick>, sel: Vec<Pick>, marks: Arc<gl::Marks>, slow_pick: bool, last_mouse: (Option<Pos2>, Option<Camera>),
     apps: Vec<Slicer>, hidden: Vec<PathBuf>, last_app: PathBuf, fav: PathBuf, app_icons: HashMap<PathBuf, egui::TextureHandle>, menu: Menu, show_hidden: bool, scanning: bool, toast: Option<(String, bool, Instant)>,
     fit_next: bool, aspect: f32,
+    /// Довкола чого обертати: 0 - те, на що дивляться, 1 - середина моделі, 2 - точка під курсором чи пальцем.
+    pivot: u8, /// Центр, поставлений вручну.
+    pin: Option<Vec3>, /// Центр ставлять вручну просто зараз.
+    placing: bool, /// Куди клацнули, ставлячи центр: чекаємо, поки знайдуться кути й отвори.
+    aim: Option<(usize, usize, Vec3, f32)>, /// Куди став би центр, якби клацнули зараз.
+    ghost: Option<Vec3>, /// Центр, довкола якого обертають просто зараз.
+    spin: Option<Vec3>,
     keep: Option<Keep>, frame: Option<(Frame, (i32, i32))>, shot: Option<(Shot, bool)>,
     quality: u8, gpus: Option<(String, String)>, gpus_asked: bool, gpu: u8, gpu_start: u8,
     previews: Previews, previews_asked: bool, repaired: bool,
     upd: update::State, fresh: Option<update::Info>, auto: bool, others: (usize, Option<Instant>),
     win: Win, win_checked: bool,
     view: Show, recent: Vec<(PathBuf, Option<egui::TextureHandle>)>, recent_view: recent::View,
+    #[cfg(feature = "mobile")]
+    phone: phone::State,
+    #[cfg(feature = "mobile")]
+    gl: Option<Arc<eframe::glow::Context>>,
 }
+
+/// Наскільки далеко від моделі можна клацнути, щоб центр усе одно став на її край; пікселі.
+const NEAR: f32 = 10.0;
+const SURFACE: &str = "Центр: точка на поверхні";
+/// Кольори осей X, Y, Z, такі самі, як біля куба видів.
+const AXES: [Color32; 3] = [c3(240, 98, 84), c3(134, 200, 92), c3(104, 168, 240)];
 
 impl App {
     /// Запам'ятовує звичайний розмір вікна; на весь екран (F11) і згорнуте не рахуються.
@@ -329,24 +372,31 @@ impl App {
         let mut app = App {
             ren: Arc::new(Mutex::new(Renderer::new(gl)?)), rx, tx,
             doc: None, error: None, loading, files: vec![], current: None,
-            cam: Camera::new(), anim: None, mode: Mode::Edges, theme: Theme::load(), gray: false, grid: true, y_up: false, panel: true,
+            cam: Camera { ortho: setting("proj") == "ortho", ..Camera::new() }, anim: None, mode: Mode::Edges, theme: Theme::load(), gray: false, grid: setting("grid") != "off", y_up: false, clean: setting("open") == "clean", swap: setting("mouse") == "swap", panel: true,
             section: None, measuring: false, full: false, topo: HashMap::new(), topo_asked: HashSet::new(),
             hover: None, sel: vec![], marks: Arc::new(gl::Marks { id: 0, hover: vec![], sel: vec![] }), slow_pick: false, last_mouse: (None, None), apps: vec![], hidden: path_list("apps-hidden"), last_app: PathBuf::from(setting("slicer")), fav: PathBuf::from(setting("favorite")), app_icons: HashMap::new(), menu: Menu::None, show_hidden: false, scanning: false, toast: None, fit_next: false, aspect: 1.5,
             keep: None, frame: None, shot: None,
+            pivot: setting("pivot").parse().ok().filter(|p| *p < 3).unwrap_or(0), pin: None, placing: false, aim: None, ghost: None, spin: None,
             quality: setting("quality").parse().ok().filter(|q| *q < 3).unwrap_or(1), gpus: None, gpus_asked: false, gpu, gpu_start: gpu,
             previews: Previews::Unknown, previews_asked: false, repaired: sys::repaired(),
             upd: update::State::Idle, fresh: None, auto: setting("updates") != "off", others: (0, None),
             win: Win::load(), win_checked: false,
             view: Show::ALL, recent: vec![], recent_view: recent::View::load(),
+            #[cfg(feature = "mobile")]
+            phone: phone::State::new(),
+            #[cfg(feature = "mobile")]
+            gl: None,
         };
         // Стартовий екран буде, лише коли програму відкрито без файлу.
         if app.loading.is_none() && app.recent_view != recent::View::Off {
             let tx = app.tx.clone();
             std::thread::spawn(move || post(&tx, Msg::Recent(recent::read())));
         }
-        if news::pending() { app.menu = Menu::News; }
         app.style(&cc.egui_ctx);
         app.ren.lock().unwrap().set_quality(app.quality);
+        // Слайсери, прев'ю у Провіднику та оновлення - лише для комп'ютера.
+        if cfg!(feature = "mobile") { return Ok(app); }
+        if news::pending() { app.menu = Menu::News; }
         find_apps(&app.tx, false);
         app.previews_at_start();
         app.updates_at_start();
@@ -374,12 +424,16 @@ impl App {
             s.interaction.selectable_labels = false;
             s.interaction.tooltip_delay = 0.35;
             s.animation_time = 0.0;
-            for (_, f) in s.text_styles.iter_mut() { f.size = 13.0; }
+            for (_, f) in s.text_styles.iter_mut() { f.size = if cfg!(feature = "mobile") { 14.0 } else { 13.0 }; }
         });
+        #[cfg(feature = "mobile")]
+        droid::bars(self.light());
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.light() { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
     }
     fn open(&mut self, ctx: &egui::Context, p: PathBuf, note: bool) {
         self.keep = None;
+        #[cfg(feature = "mobile")]
+        { self.phone.opening = note; }
         self.loading = Some(fname(&p));
         self.current = Some(p.clone());
         start(&self.tx, p, note);
@@ -408,7 +462,13 @@ impl App {
             let Ok(m) = self.rx.try_recv() else { break };
             let now = GEN.load(Ordering::SeqCst);
             match m {
-                Msg::Open(p) => self.open(ctx, p, true),
+                #[cfg(feature = "mobile")]
+                Msg::Open(_) if std::mem::take(&mut self.phone.cancel) => {}
+                Msg::Open(p) => {
+                    #[cfg(feature = "mobile")]
+                    { self.phone.copying = false; }
+                    self.open(ctx, p, true)
+                }
                 Msg::Recent(v) => self.recent = v.into_iter().map(|(p, s)| (p, s.map(|s| ctx.load_texture("recent", egui::ColorImage::from_rgba_unmultiplied(s.size, &s.px), egui::TextureOptions::LINEAR)))).collect(),
                 Msg::Slicers(list, asked) => {
                     self.scanning = false;
@@ -434,6 +494,10 @@ impl App {
                 }
                 Msg::Changed { gen } if gen == now => self.reload(ctx, true),
                 Msg::Note(t, bad) => self.say(t, bad),
+                #[cfg(feature = "mobile")]
+                Msg::Coming(n) => { (self.phone.cancel, self.phone.copying) = (false, n.is_some()); self.error = None; self.loading = n; }
+                #[cfg(feature = "mobile")]
+                Msg::Closed => if self.doc.is_none() { let _ = self.ren.lock().unwrap().set(gl, &[]); },
                 Msg::Gpus(g) => self.gpus = Some(g),
                 Msg::Previews(c, asked) => self.previews_answer(c, asked),
                 Msg::Update(r, asked) => self.update_answer(r, asked),
@@ -479,6 +543,8 @@ impl App {
                             (self.cam.yaw, self.cam.pitch) = camera::HOME;
                             self.anim = None;
                             self.fit_next = true;
+                            if keep.is_none() { self.pin = None; }
+                            (self.placing, self.aim, self.ghost, self.spin) = (false, None, None, None);
                             if let Some(k) = keep {
                                 self.section = k.section;
                                 // Модель стала зовсім іншою за розміром: старий ракурс її не покаже.
@@ -522,16 +588,207 @@ impl App {
         }
         (d.lo, d.hi) = (lo, hi);
         d.floor = d.items.iter().filter(|i| view.faded(i)).map(|i| m.transform_point3(i.bounds.0).z.min(m.transform_point3(i.bounds.1).z)).fold(lo.z, f32::min);
+        self.keep_pin();
     }
     fn radius(&self) -> f32 { self.doc.as_ref().map_or(100.0, |d| ((d.hi - d.lo).length() * 0.5).max(1e-3)) }
     fn go(&mut self, ctx: &egui::Context, to: Camera) {
+        #[cfg(feature = "mobile")]
+        { self.phone.fresh = true; }
         self.anim = Some((self.cam, to, ctx.input(|i| i.time)));
         ctx.request_repaint();
     }
     fn fitted(&self, yaw: f32, pitch: f32) -> Camera {
         let mut c = Camera { yaw, pitch, ..self.cam };
-        if let Some(d) = &self.doc { c.fit((d.lo + d.hi) * 0.5, (d.hi - d.lo) * 0.5, self.aspect); }
+        if let Some(d) = &self.doc { c.fit(self.middle(), &self.outline(d), self.aspect, self.room()); }
         c
+    }
+    fn middle(&self) -> Vec3 { self.doc.as_ref().map_or(Vec3::ZERO, |d| (d.lo + d.hi) * 0.5) }
+    /// Точки видимих тіл для рамки. З важкої моделі досить частини, а крайні за осями беремо завжди.
+    fn outline(&self, d: &Doc) -> Vec<Vec3> {
+        let m = self.model();
+        let any = d.items.iter().any(|i| self.view.body(i));
+        let parts = || d.items.iter().filter(|i| if any { self.view.body(i) } else { i.part.role == Role::Normal });
+        let step = (parts().map(|i| i.part.pos.len()).sum::<usize>() / 20_000).max(1);
+        let mut out = vec![];
+        for i in parts() {
+            let pos = &i.part.pos;
+            out.extend(pos.iter().step_by(step).map(|p| m.transform_point3(Vec3::from(*p))));
+            if step > 1 {
+                let mut ends = [[f32::MAX; 4], [f32::MIN; 4]].map(|e| [e; 3]);
+                for p in pos { for a in 0..3 {
+                    if p[a] < ends[0][a][0] { ends[0][a] = [p[a], p[0], p[1], p[2]]; }
+                    if p[a] > ends[1][a][0] { ends[1][a] = [p[a], p[0], p[1], p[2]]; }
+                } }
+                out.extend(ends.iter().flatten().filter(|e| e[0].abs() < f32::MAX).map(|e| m.transform_point3(Vec3::new(e[1], e[2], e[3]))));
+            }
+        }
+        out
+    }
+    /// Яку частку половини екрана може зайняти модель: ліворуч, праворуч, унизу, вгорі.
+    fn room(&self) -> [f32; 4] {
+        #[cfg(feature = "mobile")]
+        return self.phone_room();
+        #[allow(unreachable_code)]
+        [0.84, 0.84, 0.78, 0.78]
+    }
+    /// Показує всю модель.
+    fn show_all(&mut self, ctx: &egui::Context) { let t = self.fitted(self.cam.yaw, self.cam.pitch); self.go(ctx, t); }
+    /// Вибирає центр обертання, коли починають тягнути.
+    fn start_spin(&mut self, x: f32, y: f32, rect: Rect) {
+        let (mid, h) = (self.middle(), rect.height());
+        let hit = |s: &Self, x, y| s.pick(x, y, h).map(|p| p.2);
+        let p = match (self.pin, self.pivot) {
+            (Some(p), _) => p,
+            (_, 1) => mid,
+            (_, 2) => hit(self, x, y).unwrap_or(mid),
+            // Звичайно крутимо довкола того, на що дивляться: переносити ціль не треба.
+            _ => { self.spin = Some(self.cam.heart()); return; }
+        };
+        self.cam.depth_to(p);
+        self.spin = Some(p);
+    }
+    /// Подвійне клацання: наблизити це місце, а якщо вже наближено або клацнули повз модель - показати її всю.
+    fn zoom_tap(&mut self, ctx: &egui::Context, x: f32, y: f32, h: f32) {
+        let full = self.fitted(self.cam.yaw, self.cam.pitch).dist;
+        let Some((_, _, q)) = self.pick(x, y, h).filter(|_| self.cam.dist > full * 0.6) else { return self.show_all(ctx) };
+        let t = Camera { target: q, dist: full * 0.38, spot: [0.0; 2], ..self.cam };
+        self.go(ctx, t);
+        #[cfg(feature = "mobile")]
+        { self.phone.fresh = false; }
+    }
+    /// Режим, у якому центр обертання ставлять вручну: видно сітки, діють повзунки та клацання по моделі.
+    fn place(&mut self, on: bool) {
+        if on == self.placing { return; }
+        self.placing = on;
+        (self.aim, self.ghost, self.last_mouse) = (None, None, (None, None));
+        if on { self.measuring = false; self.clear_marks(); self.pin.get_or_insert(self.middle()); }
+        else if self.pin.is_some_and(|p| p.distance(self.middle()) < self.radius() * 1e-4) { self.pin = None; }
+    }
+    fn reset_pivot(&mut self) { self.set_pivot(0); self.placing = false; (self.aim, self.ghost) = (None, None); }
+    /// Куди вказали: тіло, трикутник, точка й чи це зріз. Якщо промінь пройшов зовсім поруч із моделлю, беремо найближчий край.
+    fn spot(&self, x: f32, y: f32, h: f32, reach: f32) -> Option<(usize, usize, Vec3, bool)> {
+        let t0 = Instant::now();
+        if let Some(p) = self.pick(x, y, h) { return Some(self.on_cut(x, y, h, p)); }
+        // На дуже важкій моделі шукаємо рідше, щоб не було паузи.
+        let (rings, dirs) = if t0.elapsed().as_millis() > 25 { (1, 4) } else { (3, 12) };
+        for r in 1..=rings { for k in 0..dirs {
+            // Пошук не має зупиняти рух: краще трохи промахнутися, ніж завмерти.
+            if t0.elapsed().as_millis() > 45 { return None; }
+            let (s, c) = (std::f32::consts::TAU * k as f32 / dirs as f32).sin_cos();
+            let q = reach * r as f32 / rings as f32;
+            let (u, v) = (x + c * q, y + s * q);
+            if let Some(p) = self.pick(u, v, h) { return Some(self.on_cut(u, v, h, p)); }
+        } }
+        None
+    }
+    /// Суцільний зріз намальовано заливкою, трикутників там немає. Якщо перше влучання - стінка зсередини, вказали саме на зріз.
+    fn on_cut(&self, x: f32, y: f32, h: f32, (i, t, p): (usize, usize, Vec3)) -> (usize, usize, Vec3, bool) {
+        let flat = || {
+            let (cut, it) = (self.cut()?, self.doc.as_ref()?.items.get(i)?);
+            let (o, dir) = self.cam.ray(x, y, h, self.radius());
+            let n = cut.truncate();
+            let k = (cut.w - n.dot(o)) / n.dot(dir);
+            let [a, b, c] = it.part.solid().tri(t).map(|v| self.model().transform_point3(v));
+            (n.dot(dir) < 0.0 && k > 0.0 && k < (p - o).dot(dir) && (b - a).cross(c - a).dot(dir) > 0.0).then(|| o + dir * k)
+        };
+        match flat() { Some(q) => (i, t, q, true), None => (i, t, p, false) }
+    }
+    /// До чого прилипне центр: кут, середина отвору чи кола. `None` - ще рахуємо сусідство граней.
+    fn snap(&mut self, i: usize, t: usize, hit: Vec3, tol: f32) -> Option<(Vec3, &'static str)> {
+        let topo = self.topo_of(i)?;
+        let m = self.model();
+        let f = topo.feature(t, m.inverse().transform_point3(hit).as_dvec3(), tol as f64, false);
+        let name = match f.kind { Kind::Point(_) => "Центр: кут", Kind::Circle { .. } => "Центр: середина кола", Kind::Cylinder { .. } => if f.name == "Отвір" { "Центр: середина отвору" } else { "Центр: вісь циліндра" }, _ => SURFACE };
+        Some(f.middle().map_or((hit, SURFACE), |q| (m.transform_point3(q.as_vec3()), name)))
+    }
+    /// Ставить центр туди, куди клацнули. Точка на поверхні з'являється одразу, а до кута чи отвору прилипає, щойно їх знайдено.
+    fn aim_at(&mut self, x: f32, y: f32, h: f32, reach: f32, free: bool) {
+        self.aim = None;
+        let Some((i, t, hit, cut)) = self.spot(x, y, h, reach) else { return self.say(tr("Повз модель. Клацніть по ній").into(), false) };
+        self.pin = Some(hit);
+        self.keep_pin();
+        if free || cut { return self.say(tr(SURFACE).into(), false); }
+        self.aim = Some((i, t, hit, self.cam.mm_per_px(h) * reach * 0.8));
+        self.aim_snap();
+        if self.aim.is_some() { self.say(tr(SURFACE).into(), false); }
+    }
+    fn aim_snap(&mut self) {
+        let Some((i, t, hit, tol)) = self.aim else { return };
+        let Some((q, name)) = self.snap(i, t, hit, tol) else { return };
+        self.aim = None;
+        self.pin = Some(q);
+        self.keep_pin();
+        self.say(tr(name).into(), false);
+    }
+    /// Поки курсор водять по моделі, показуємо, куди стане центр.
+    fn aim_hover(&mut self, p: Option<Pos2>, rect: Rect, busy: bool) {
+        let Some(p) = p.filter(|_| !busy) else { self.ghost = None; return };
+        if self.last_mouse == (Some(p), Some(self.cam)) { return; }
+        self.last_mouse = (Some(p), Some(self.cam));
+        self.ghost = None;
+        if self.slow_pick { return; }
+        let (t0, h) = (Instant::now(), rect.height());
+        if let Some((i, t, hit, cut)) = self.spot(p.x - rect.center().x, rect.center().y - p.y, h, NEAR) {
+            self.ghost = if cut { Some(hit) } else { self.snap(i, t, hit, self.cam.mm_per_px(h) * NEAR * 0.8).map(|s| s.0).or(Some(hit)) };
+        }
+        self.slow_pick = t0.elapsed().as_millis() > 60;
+    }
+    /// Поставлений центр не виходить за габарити видимої моделі.
+    fn keep_pin(&mut self) {
+        if let (Some(p), Some(d)) = (&mut self.pin, &self.doc) { if d.lo.cmple(d.hi).all() { *p = p.clamp(d.lo, d.hi); } }
+    }
+    /// Повзунки X, Y, Z з відстанню від краю моделі.
+    fn place_rows(&mut self, ui: &mut egui::Ui, w: f32, h: f32) {
+        let (Some(mut q), Some(d)) = (self.pin, &self.doc) else { return };
+        let p = self.pal();
+        for a in 0..3 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = h;
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, h), Sense::hover());
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, ["X", "Y", "Z"][a], FontId::new(14.0, FontFamily::Name("b".into())), AXES[a]);
+                ui.spacing_mut().slider_width = w - 16.0 - 88.0;
+                let s = (d.hi[a] - d.lo[a]).max(1e-6);
+                let mut t = (q[a] - d.lo[a]) / s;
+                let step = if h > 30.0 { egui::style::HandleShape::Circle } else { ui.visuals().handle_shape };
+                if ui.add(egui::Slider::new(&mut t, 0.0..=1.0).show_value(false).handle_shape(step)).changed() { q[a] = d.lo[a] + s * t; self.aim = None; }
+                let (r, _) = ui.allocate_exact_size(vec2(72.0, h), Sense::hover());
+                ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, len(q[a] - d.lo[a]), FontId::proportional(13.0), p.text);
+            });
+        }
+        self.pin = Some(q);
+    }
+    /// Допоміжні сітки: три площини й осі через майбутній центр.
+    fn place_grid(&self, ui: &egui::Ui, rect: Rect) {
+        let (Some(q), Some(d)) = (self.pin.filter(|_| self.placing), &self.doc) else { return };
+        let pa = ui.painter();
+        let grow = Vec3::splat(self.radius() * 0.12);
+        let (lo, hi) = (d.lo - grow, d.hi + grow);
+        // Крок 1, 2 або 5, щоб на найдовшу сторону припадало близько десяти клітинок.
+        let raw = (hi - lo).max_element() / 10.0;
+        let ten = 10f32.powf(raw.log10().floor());
+        let step = ten * [1.0, 2.0, 5.0, 10.0].into_iter().find(|k| k * ten >= raw).unwrap_or(10.0);
+        let line = |a: Vec3, b: Vec3, s: Stroke| {
+            // Шматками: якщо частина лінії позаду ока, решту все одно видно.
+            let at = |t: f32| self.cam.at(a.lerp(b, t), rect.height()).map(|(x, y)| rect.center() + vec2(x, -y));
+            for i in 0..6 { if let (Some(u), Some(v)) = (at(i as f32 / 6.0), at((i + 1) as f32 / 6.0)) { pa.line_segment([u, v], s); } }
+        };
+        for n in 0..3 {
+            let (b, c) = ((n + 1) % 3, (n + 2) % 3);
+            // Площина, на яку дивимося збоку, лише заважала б.
+            let s = Stroke::new(1.0_f32, AXES[n].gamma_multiply(0.42 * self.cam.back()[n].abs()));
+            for (u, v) in [(b, c), (c, b)] {
+                let (from, to) = (((lo[u] - q[u]) / step).ceil() as i32, ((hi[u] - q[u]) / step).floor() as i32);
+                for k in from..=to {
+                    let (mut e, mut f) = (q, q);
+                    (e[u], f[u], e[v], f[v]) = (q[u] + k as f32 * step, q[u] + k as f32 * step, lo[v], hi[v]);
+                    line(e, f, s);
+                }
+            }
+        }
+        for a in 0..3 { let (mut e, mut f) = (q, q); (e[a], f[a]) = (lo[a], hi[a]); line(e, f, Stroke::new(2.0_f32, AXES[a])); }
+        let spot = |q| self.cam.at(q, rect.height()).map(|(x, y)| rect.center() + vec2(x, -y));
+        if let Some(c) = self.ghost.and_then(spot) { pa.circle_stroke(c, 7.0, Stroke::new(3.0_f32, ON_YELLOW)); pa.circle_stroke(c, 7.0, Stroke::new(1.5_f32, YELLOW)); }
+        if let Some((x, y)) = self.cam.at(q, rect.height()) { pa.circle(rect.center() + vec2(x, -y), 6.0, YELLOW, Stroke::new(1.5_f32, ON_YELLOW)); }
     }
     fn look(&mut self, ctx: &egui::Context, dir: Vec3) {
         use std::f32::consts::FRAC_PI_2 as Q;
@@ -555,7 +812,7 @@ impl App {
         let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(dir));
         let cut = self.cut();
         let keep = |p: Vec3| cut.is_none_or(|c| m.transform_point3(p).dot(c.truncate()) <= c.w);
-        let (i, (k, t)) = d.items.iter().enumerate().filter(|i| self.view.body(i.1))
+        let (i, (k, t)) = d.items.iter().enumerate().filter(|i| self.view.body(i.1) && mesh::hits_box(i.1.bounds.0, i.1.bounds.1, lo, ld))
             .filter_map(|(n, i)| mesh::pick(i.part.solid(), lo, ld, keep).map(|h| (n, h))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
         Some((i, t, o + dir * k))
     }
@@ -565,15 +822,19 @@ impl App {
         self.marks = Arc::new(gl::Marks { id: self.marks.id + 1, hover: self.hover.as_ref().map_or(vec![], |p| soup(&p.f)), sel: self.sel.iter().flat_map(|p| soup(&p.f)).collect() });
     }
     /// Елемент під курсором. Сусідство граней рахується один раз на тіло, у фоні.
+    /// Сусідство граней тіла. Перший раз рахується у фоні, тоді тут `None`.
+    fn topo_of(&mut self, i: usize) -> Option<Arc<Topo>> {
+        if let Some(t) = self.topo.get(&i) { return Some(t.clone()); }
+        let part = self.doc.as_ref()?.items.get(i)?.part.clone();
+        if self.topo_asked.insert(i) {
+            let (tx, gen) = (self.tx.clone(), GEN.load(Ordering::SeqCst));
+            std::thread::spawn(move || post(&tx, Msg::Topo { gen, i, topo: Arc::new(mesh::background(|| Topo::new(part.solid()))) }));
+        }
+        None
+    }
     fn element(&mut self, x: f32, y: f32, h: f32, free: bool) -> Option<Pick> {
         let (i, t, hit) = self.pick(x, y, h)?;
-        let Some(topo) = self.topo.get(&i).cloned() else {
-            if self.topo_asked.insert(i) {
-                let (tx, part, gen) = (self.tx.clone(), self.doc.as_ref()?.items[i].part.clone(), GEN.load(Ordering::SeqCst));
-                std::thread::spawn(move || post(&tx, Msg::Topo { gen, i, topo: Arc::new(mesh::background(|| Topo::new(part.solid()))) }));
-            }
-            return None;
-        };
+        let topo = self.topo_of(i)?;
         let p = self.model().inverse().transform_point3(hit).as_dvec3();
         Some(Pick { part: i, f: topo.feature(t, p, (self.cam.mm_per_px(h) * 7.0) as f64, free) })
     }
@@ -613,14 +874,15 @@ impl App {
         if k(Key::F5) { self.reload(ctx, false); }
         if k(Key::F11) { self.toggle_full(ctx); }
         if self.doc.is_none() { return; }
-        if k(Key::F) { let t = self.fitted(self.cam.yaw, self.cam.pitch); self.go(ctx, t); }
+        if k(Key::F) { self.show_all(ctx); }
         if k(Key::H) { let t = self.fitted(camera::HOME.0, camera::HOME.1); self.go(ctx, t); }
         if k(Key::E) { self.mode = match self.mode { Mode::Edges => Mode::Faces, Mode::Faces => Mode::Wire, Mode::Wire => Mode::Xray, Mode::Xray => Mode::Edges }; }
         if k(Key::C) && self.painted() { self.gray ^= true; }
         if k(Key::X) { self.toggle_section(); }
-        if k(Key::M) { self.measuring = !self.measuring; self.clear_marks(); }
+        if k(Key::R) { self.place(!self.placing); }
+        if k(Key::M) { self.place(false); self.measuring = !self.measuring; self.clear_marks(); }
         if k(Key::Escape) {
-            if !self.sel.is_empty() { self.clear_marks() } else if self.measuring { self.measuring = false; self.clear_marks() } else { self.section = None }
+            if self.placing { self.place(false) } else if !self.sel.is_empty() { self.clear_marks() } else if self.measuring { self.measuring = false; self.clear_marks() } else { self.section = None }
         }
     }
     /// Чи має модель власні кольори або текстури.
@@ -629,15 +891,33 @@ impl App {
         self.full ^= true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full));
     }
+    pub fn set_theme(&mut self, ctx: &egui::Context, n: usize) { self.theme = Theme::ALL[n].0; self.theme.save(); self.style(ctx); }
+    pub fn set_ortho(&mut self, on: bool) { self.cam.ortho = on; self.anim = None; save_setting("proj", if on { "ortho" } else { "persp" }); }
+    pub fn set_grid(&mut self, on: bool) { self.grid = on; save_setting("grid", if on { "on" } else { "off" }); }
+    pub fn set_clean(&mut self, on: bool) { self.clean = on; save_setting("open", if on { "clean" } else { "full" }); }
+    /// Яка вісь моделі дивиться вгору: Y чи Z.
+    pub fn set_up(&mut self, y: bool) {
+        if self.y_up == y { return; }
+        self.y_up = y;
+        self.pin = None;
+        (self.placing, self.aim, self.ghost) = (false, None, None);
+        self.rebound();
+        self.fit_next = true;
+    }
     fn toggle_section(&mut self) { self.section = if self.section.is_some() { None } else { Some(Section { axis: 1, t: 0.5, flip: true }) }; }
     fn dialog(&self) { pick_file(&self.tx, self.current.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)); }
 
     fn scene(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
-        self.aspect = rect.width() / rect.height().max(1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        #[cfg(feature = "mobile")]
+        self.reshape(aspect);
+        self.aspect = aspect;
         if self.fit_next {
             self.fit_next = false;
+            #[cfg(feature = "mobile")]
+            { self.phone.fresh = true; }
             self.cam = self.fitted(self.cam.yaw, self.cam.pitch);
         }
         if let Some((a, b, t0)) = self.anim {
@@ -645,34 +925,49 @@ impl App {
             let e = 1.0 - (1.0 - t).powi(3);
             let mut dy = (b.yaw - a.yaw).rem_euclid(std::f32::consts::TAU);
             if dy > std::f32::consts::PI { dy -= std::f32::consts::TAU; }
-            self.cam = Camera { yaw: a.yaw + dy * e, pitch: a.pitch + (b.pitch - a.pitch) * e, dist: a.dist + (b.dist - a.dist) * e, target: a.target.lerp(b.target, e), ortho: b.ortho };
+            self.cam = Camera { yaw: a.yaw + dy * e, pitch: a.pitch + (b.pitch - a.pitch) * e, dist: a.dist + (b.dist - a.dist) * e, target: a.target.lerp(b.target, e), ortho: b.ortho, spot: b.spot };
             if t >= 1.0 { self.anim = None } else { ctx.request_repaint() }
         }
         let r = ui.allocate_rect(rect, Sense::click_and_drag());
+        // Коли вказують точку, рука може трохи здригнутися або затриматися: це все одно клацання, а не обертання.
+        let exact = self.placing || self.measuring;
+        ctx.options_mut(|o| {
+            o.input_options.max_click_dist = if cfg!(feature = "mobile") { 14.0 } else if exact { 10.0 } else { 6.0 };
+            o.input_options.max_click_duration = if exact { 10.0 } else { 0.8 };
+        });
+        let was = self.cam.target;
         let rad = self.radius();
         let h = rect.height();
-        if self.doc.is_some() {
+        #[cfg(feature = "mobile")]
+        if self.doc.is_some() { self.touch(&ctx, &r, rect); if self.measuring { self.touch_measure(rect); } }
+        if self.doc.is_some() && !cfg!(feature = "mobile") {
             let d = r.drag_delta();
             let shift = ctx.input(|i| i.modifiers.shift);
             if d != Vec2::ZERO {
                 self.anim = None;
-                if r.dragged_by(PointerButton::Middle) || shift { self.cam.pan(d.x, d.y, h) } else { self.cam.orbit(d.x, d.y) }
+                if r.dragged_by(PointerButton::Middle) || (self.swap && r.dragged_by(PointerButton::Primary)) != shift { self.cam.pan(d.x, d.y, h) } else {
+                    if self.spin.is_none() { let o = r.interact_pointer_pos().unwrap_or(rect.center()); self.start_spin(o.x - rect.center().x, rect.center().y - o.y, rect); }
+                    self.cam.orbit_at(self.spin.unwrap_or(self.cam.heart()), d.x, d.y);
+                }
             }
-            let mid = self.doc.as_ref().map_or(Vec3::ZERO, |d| (d.lo + d.hi) * 0.5);
+            if !r.dragged() { self.spin = None; }
+            if self.placing { ctx.set_cursor_icon(CursorIcon::Crosshair); self.aim_hover(r.hover_pos(), rect, r.dragged()); }
+            let mid = self.middle();
             if let Some(p) = r.hover_pos() {
                 let (wheel, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
                 let f = (-wheel * 0.0035).exp() / if wheel == 0.0 { pinch } else { 1.0 };
                 let (x, y) = (p.x - rect.center().x, rect.center().y - p.y);
                 if f != 1.0 { self.anim = None; self.cam.zoom(f, x, y, h, rad); }
-                if d != Vec2::ZERO || f != 1.0 { self.cam.keep_near(mid, rad); }
-                if !self.measuring && r.double_clicked() {
-                    // Подвійне клацання ставить центр обертання в цю точку.
-                    if let Some((_, _, q)) = self.pick(x, y, h) { let t = Camera { target: q, ..self.cam }; self.go(&ctx, t); }
+                if self.spin.is_none() && d != Vec2::ZERO || f != 1.0 { self.cam.keep_near(mid, rad, was); }
+                if self.placing { if r.clicked() { self.aim_at(x, y, h, NEAR, ctx.input(|i| i.modifiers.shift)); } }
+                else if !self.measuring && r.double_clicked() {
+                    self.zoom_tap(&ctx, x, y, h);
                 }
-                if r.double_clicked_by(PointerButton::Middle) { let t = self.fitted(self.cam.yaw, self.cam.pitch); self.go(&ctx, t); }
+                if r.double_clicked_by(PointerButton::Middle) { self.show_all(&ctx); }
             }
         }
-        if self.doc.is_some() && self.measuring { self.measure_input(&ctx, &r, rect); }
+        self.aim_snap();
+        if self.doc.is_some() && self.measuring && !cfg!(feature = "mobile") { self.measure_input(&ctx, &r, rect); }
         let p = self.pal();
         let (lo, hi) = self.doc.as_ref().map_or((Vec3::ZERO, Vec3::ZERO), |d| (d.lo, d.hi));
         let mid = (lo + hi) * 0.5;
@@ -697,6 +992,15 @@ impl App {
             visible: each(&|i| self.view.body(i)), ghost: each(&|i| self.view.ghost(i)), partial: each(&|i| self.view.partial(i)), faded: each(&|i| self.view.faded(i)), paint: self.view.paint, hide: self.view.hide,
         };
         let px = ctx.pixels_per_point();
+        #[cfg(feature = "mobile")]
+        if let Some(gl) = &self.gl {
+            let s = ctx.viewport_rect().size() * px;
+            let v = egui::epaint::ViewportInPixels::from_points(&rect, px, [s.x.round() as u32, s.y.round() as u32]);
+            let mut ren = self.ren.lock().unwrap();
+            ren.beat(ctx.input(|i| i.pointer.any_down() || i.any_touches()));
+            ren.prepare(gl, &frame, (v.width_px, v.height_px));
+            if ren.lively() { ctx.request_repaint(); }
+        }
         self.frame = Some((frame.clone(), (((rect.width() * px) as i32).max(1), ((rect.height() * px) as i32).max(1))));
         let (ren, again) = (self.ren.clone(), ctx.clone());
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -705,6 +1009,7 @@ impl App {
             if let Some(ms) = again_in { again.request_repaint_after(std::time::Duration::from_millis(ms)); }
         })) });
         self.overlay(ui, rect);
+        self.place_grid(ui, rect);
     }
 
     fn overlay(&self, ui: &egui::Ui, rect: Rect) {
@@ -913,7 +1218,21 @@ impl App {
     fn bottom(&mut self, ctx: &egui::Context) {
         if self.doc.is_none() { return; }
         let p = self.pal();
-        if self.section.is_some() {
+        if self.placing {
+            egui::Area::new("place".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                const W: f32 = 360.0;
+                ui.set_width(W);
+                ui.label(RichText::new(tr("Клацніть кут, отвір чи грань. З Shift - без прилипання")).size(12.0).color(p.dim));
+                self.place_rows(ui, W, 24.0);
+                ui.horizontal(|ui| {
+                    let b = |t: &str, on: bool| egui::Button::new(RichText::new(t).color(if on { ON_YELLOW } else { p.text })).fill(if on { YELLOW } else { p.hover }).min_size(vec2((W - 16.0) / 3.0, 26.0));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui.add(b(tr("Посередині"), false)).clicked() { self.pin = Some(self.middle()); }
+                    if ui.add(b(tr("Скинути"), false)).clicked() { self.reset_pivot(); self.say(tr("Центр обертання стандартний").into(), false); }
+                    if ui.add(b(tr("Готово"), true)).clicked() { self.place(false); }
+                });
+            }));
+        } else if self.section.is_some() {
             egui::Area::new("section".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
                 let mut s = self.section.unwrap();
                 ui.add_space(4.0);
@@ -940,10 +1259,11 @@ impl App {
         egui::Area::new("bottom".into()).pivot(Align2::LEFT_BOTTOM).fixed_pos(pos2(x, ctx.content_rect().bottom() - 12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.group(ui, tr("Інструменти"), |s, ui| {
-                if s.btn(ui, Icon::Fit, false, tr("Показати все (F)")) { let t = s.fitted(s.cam.yaw, s.cam.pitch); s.go(ctx, t); }
+                if s.btn(ui, Icon::Fit, false, tr("Показати все (F)")) { s.show_all(ctx); }
                 if s.btn(ui, Icon::Full, s.full, tr("На весь екран (F11)")) { s.toggle_full(ctx); }
                 if s.btn(ui, Icon::Section, s.section.is_some(), tr("Розріз (X)")) { s.toggle_section(); }
-                if s.btn(ui, Icon::Measure, s.measuring, tr("Лінійка: грані, ребра, отвори (M)")) { s.measuring = !s.measuring; s.clear_marks(); }
+                if s.btn(ui, Icon::Measure, s.measuring, tr("Лінійка: грані, ребра, отвори (M)")) { s.place(false); s.measuring = !s.measuring; s.clear_marks(); }
+                if s.btn(ui, Icon::Pivot, s.placing || s.pin.is_some(), tr("Поставити центр обертання вручну (R)")) { s.place(!s.placing); }
             });
             ui.separator();
             self.group(ui, tr("Вигляд"), |s, ui| {
@@ -953,23 +1273,18 @@ impl App {
             });
             ui.separator();
             self.group(ui, tr("Сцена"), |s, ui| {
-                if s.btn(ui, if s.cam.ortho { Icon::Ortho } else { Icon::Persp }, false, if s.cam.ortho { tr("Паралельна проєкція. Увімкнути перспективу") } else { tr("Перспектива. Увімкнути паралельну проєкцію") }) { s.cam.ortho ^= true; s.anim = None; }
+                if s.btn(ui, if s.cam.ortho { Icon::Ortho } else { Icon::Persp }, false, if s.cam.ortho { tr("Паралельна проєкція. Увімкнути перспективу") } else { tr("Перспектива. Увімкнути паралельну проєкцію") }) { s.set_ortho(!s.cam.ortho); }
                 if s.btn(ui, Icon::Up, s.y_up, tr("Поставити модель: вісь Y вгору")) {
-                    s.y_up ^= true;
-                    s.rebound();
-                    s.cam = s.fitted(s.cam.yaw, s.cam.pitch);
+                    s.set_up(!s.y_up);
                 }
-                if s.btn(ui, Icon::Grid, s.grid, tr("Сітка й тінь")) { s.grid ^= true; }
+                if s.btn(ui, Icon::Grid, s.grid, tr("Сітка й тінь")) { s.set_grid(!s.grid); }
                 if s.painted() {
                     let (i, t) = if s.gray { (Icon::Gray, tr("Усе сірим. Показати кольори моделі (C)")) } else { (Icon::Color, tr("Кольори моделі. Показати все сірим (C)")) };
                     if s.btn(ui, i, false, t) { s.gray ^= true; }
                 } else { s.btn(ui, Icon::Gray, false, tr("У цій моделі немає кольорів і текстур")); }
                 let now = s.theme.index();
-                let (next, _, _) = Theme::ALL[(now + 1) % Theme::ALL.len()];
                 if s.btn(ui, Theme::ALL[now].2, false, &tf("Тема: {}. Клацніть, щоб увімкнути: {}", &[&tr(Theme::SMALL[now]), &tr(Theme::SMALL[(now + 1) % Theme::ALL.len()])])) {
-                    s.theme = next;
-                    next.save();
-                    s.style(ctx);
+                    s.set_theme(ctx, (now + 1) % Theme::ALL.len());
                 }
             });
         })));
@@ -982,7 +1297,10 @@ impl App {
         let p = self.pal();
         let mut act: Option<Option<Vec3>> = None;
         // Під кнопкою скріншота. Біля куба є власний запас місця для осей, тож відступ менший.
-        egui::Area::new("cube".into()).anchor(Align2::RIGHT_TOP, vec2(-4.0, 52.0)).show(ctx, |ui| {
+        let cube = egui::Area::new("cube".into()).anchor(Align2::RIGHT_TOP, vec2(-4.0, 52.0));
+        #[cfg(feature = "mobile")]
+        let cube = egui::Area::new("cube".into()).fixed_pos(self.cube_at(ctx));
+        cube.show(ctx, |ui| {
             let (area, resp) = ui.allocate_exact_size(vec2(132.0, 166.0), Sense::click_and_drag());
             let pa = ui.painter();
             let c = pos2(area.center().x, area.top() + 66.0);
@@ -1021,7 +1339,7 @@ impl App {
                 pa.add(egui::Shape::convex_polygon(quad(-1.0, 1.0, -1.0, 1.0), Color32::from(fill), Stroke::new(1.2_f32, p.dim)));
                 // Позиція курсора в координатах грані.
                 let mut lit_face = false;
-                if let Some(m) = resp.hover_pos().filter(|_| !resp.dragged()) {
+                if let Some(m) = resp.hover_pos().or(resp.interact_pointer_pos()).filter(|_| !resp.dragged()) {
                     let (e, f, q) = (at(1.0, 0.0) - at(0.0, 0.0), at(0.0, 1.0) - at(0.0, 0.0), m - at(0.0, 0.0));
                     let det = e.x * f.y - e.y * f.x;
                     let (a, b) = ((q.x * f.y - q.y * f.x) / det, (e.x * q.y - e.y * q.x) / det);
@@ -1283,19 +1601,23 @@ fn group(n: usize) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(gl) = frame.gl().cloned() { self.messages(ctx, &gl); self.take_shot(ctx, &gl); }
+        #[cfg(feature = "mobile")]
+        { self.gl = frame.gl().cloned(); self.phone(ctx); return; }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) { self.open(ctx, p, true); }
         self.keys(ctx);
         self.watch_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.scene(ui));
-        // На весь екран лишається сама модель; панелі повертаються, коли курсор біля них.
-        let full = self.full;
-        let near = |f: fn(Pos2, Rect) -> bool| !full || ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| f(p, i.content_rect())));
-        let (low, high) = (near(|p, r| p.y > r.bottom() - 130.0), near(|p, r| p.y < r.top() + 240.0 && p.x > r.right() - 250.0));
-        if !self.full { self.browser(ctx); self.settings(ctx); }
+        // На весь екран або в режимі «Лише модель» панелі сховано; вони повертаються, коли курсор біля них або відкрито їхнє меню.
+        let (full, menu) = (self.full, self.menu);
+        let bare = full || self.clean && self.doc.is_some();
+        let near = |m: &[Menu], f: fn(Pos2, Rect) -> bool| !bare || m.contains(&menu) || ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| f(p, i.content_rect())));
+        let low = near(&[Menu::Fils, Menu::Plates], |p, r| p.y > r.bottom() - 130.0);
+        let high = near(&[Menu::Shot], |p, r| p.y < r.top() + 240.0 && p.x > r.right() - 250.0);
+        if !full && near(&[Menu::Settings], |p, r| p.x < r.left() + 250.0 && p.y < r.bottom() - 130.0) { self.browser(ctx); self.settings(ctx); }
         if high { self.compass(ctx); self.camera(ctx); }
-        if near(|p, r| p.y < r.top() + 90.0) { self.top(ctx); self.switcher(ctx); self.apps_bar(ctx); }
+        if near(&[Menu::Save, Menu::Apps], |p, r| p.y < r.top() + 90.0) { self.top(ctx); self.switcher(ctx); self.apps_bar(ctx); }
         self.toast(ctx);
-        if low || self.section.is_some() { self.bottom(ctx); }
+        if low || self.section.is_some() || self.placing { self.bottom(ctx); }
         self.center(ctx);
         self.news(ctx);
     }
@@ -1321,9 +1643,22 @@ mod tests {
     }
 }
 
+/// Прев'ю для файлових менеджерів Linux: `shybka --thumb модель вихід.png розмір`.
+#[cfg(all(target_os = "linux", not(feature = "ios")))]
+fn thumb() -> Option<bool> {
+    let a: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+    let size = a.get(2).and_then(|s| s.to_str()?.parse::<usize>().ok()).unwrap_or(256).clamp(16, 1024);
+    let (file, out) = (PathBuf::from(a.first()?), PathBuf::from(a.get(1)?));
+    let l = std::panic::catch_unwind(|| load::load(&file)).ok()?.ok()?;
+    let b = shybka_core::export::png(size as u32, size as u32, &shybka_core::raster::render(&l.parts, size))?;
+    Some(std::fs::write(out, b).is_ok())
+}
+#[cfg(not(any(target_os = "android", feature = "ios")))]
 fn main() {
     #[cfg(windows)]
     if let Some(c) = shybka_preview::cli(&std::env::args().skip(1).collect::<Vec<_>>()) { std::process::exit(c); }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).is_some_and(|a| a == "--thumb") { std::process::exit(!thumb().unwrap_or(false) as i32); }
     lang::set(&setting("lang"));
     let (tx, rx) = channel();
     // Читаємо файл ще до появи вікна: обидва процеси йдуть паралельно.
@@ -1333,15 +1668,36 @@ fn main() {
     if let Some(p) = arg { start(&tx, p, true); }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 };
     let win = Win::load();
+    #[cfg(feature = "mobile")]
+    droid::pretend();
+    #[cfg(feature = "mobile")]
+    let win = Win { size: setting_size(), ..win };
     let opt = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(win.size).with_maximized(win.max).with_min_inner_size(Win::MIN).with_icon(icon).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size(win.size).with_maximized(win.max).with_min_inner_size(if cfg!(feature = "mobile") { vec2(300.0, 300.0) } else { Win::MIN }).with_icon(icon).with_app_id("shybka").with_drag_and_drop(true),
         centered: true,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("Shybka", opt, Box::new(|cc| Ok(Box::new(App::new(cc, tx, rx, name)?)))) {
+    #[cfg(target_os = "macos")]
+    let run = |opt, make| -> Result<(), String> {
+        let events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+        mac::listen(tx.clone());
+        let mut app = eframe::create_native("Shybka", opt, make, &events);
+        events.run_app(&mut app).map_err(|e| e.to_string())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let run = |opt, make| eframe::run_native("Shybka", opt, make);
+    let to = tx.clone();
+    if let Err(e) = run(opt, Box::new(move |cc: &eframe::CreationContext<'_>| Ok(Box::new(App::new(cc, to, rx, name)?) as Box<dyn eframe::App>))) {
         eprintln!("{e}");
         rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Shybka")
             .set_description(tf("Не вдалося запустити графіку. Потрібна підтримка OpenGL 3.0, спробуйте оновити драйвер відеокарти.\n\n{}", &[&e])).show();
     }
+}
+/// Розмір «телефона» для перевірки на комп'ютері: `SHYBKA_SIZE="412 892"`.
+#[cfg(all(feature = "mobile", not(any(target_os = "android", feature = "ios"))))]
+fn setting_size() -> Vec2 {
+    let s = std::env::var("SHYBKA_SIZE").unwrap_or_default();
+    let mut n = s.split(' ').filter_map(|v| v.parse::<f32>().ok());
+    n.next().zip(n.next()).map_or(vec2(412.0, 892.0), |(w, h)| vec2(w, h))
 }

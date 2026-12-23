@@ -18,7 +18,9 @@ fn system_is_ukrainian() -> bool {
         extern "system" { fn GetUserDefaultUILanguage() -> u16; }
         unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x22 }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { crate::mac::ukrainian() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     { ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).is_some_and(|l| l.starts_with("uk")) }
 }
 
@@ -49,6 +51,110 @@ pub fn msg(s: &str) -> String {
 }
 
 const WORDS: &[(&str, &str)] = &[
+    // новий вигляд
+    ("Темна", "Dark"), ("Нічна", "Night"), ("Світла", "Light"), ("Паралельна", "Parallel"), ("При відкритті", "On opening"), ("Кнопки", "Buttons"), ("Лише модель", "Model only"),
+    ("Панелі з'являться, коли підвести курсор до краю вікна", "Panels appear when the cursor is near the window edge"),
+    ("Сітка на підлозі", "Floor grid"), ("Швидко", "Fast"), ("Якісно", "Best"), ("Миша", "Mouse"), ("Звичайна", "Normal"), ("Навпаки", "Swapped"),
+    ("Ліва кнопка пересуває, права обертає", "Left button moves, right button rotates"), ("Ліва кнопка обертає, середня пересуває", "Left button rotates, middle button moves"),
+    ("Перевіряти оновлення", "Check for updates"), ("Перевірити", "Check now"), ("Вісь угору", "Up axis"),
+    ("Колір", "Color"), ("Уся", "All"), ("Усі", "All"), ("Надіслати", "Send"), ("Відкрити", "Open"), ("Торкніться моделі або посуньте", "Tap the model or drag"),
+    ("Торкніться, щоб показати кнопки", "Tap to show the buttons"), ("Торкніться другого елемента", "Tap the second element"), ("Або «Поділитися» з іншої програми", "Or share a file from another app"),
+    ("Відкриваю", "Opening"), ("Не вдалося відкрити", "Could not open"), ("До списку", "To the list"), ("Відкрити інший", "Open another"), ("Закрити", "Close"), ("Інша програма", "Another app"),
+    ("Це не 3D-модель", "This is not a 3D model"), ("Це файл САПР", "This is a CAD file"), ("Шибка не знає файлів такого типу.", "Shybka does not know files of this type."),
+    ("Показ", "Display"), ("Програма", "App"), ("Куб виду", "View cube"), ("Автообертання екрана", "Auto-rotate screen"), ("Положення екрана", "Screen orientation"),
+    ("Звичайні", "Normal"), ("Програма за замовчуванням", "Default app"), ("За замовчуванням", "Default app"),
+    ("Подвійний дотик", "Double tap"), ("Наближає", "Zooms in"), ("Дотик повз модель", "Tap off the model"), ("Ховає все", "Hides all"), ("Нічого", "Nothing"),
+    ("Щипок двома пальцями змінює масштаб в обох варіантах", "Pinching with two fingers zooms in both"),
+    ("Один палець обертає", "One finger rotates"), ("Один палець пересуває", "One finger moves"), ("Два пальці обертають", "Two fingers rotate"), ("Два пальці пересувають", "Two fingers move"),
+    ("3D-файли відкриватимуться в Шибці одним дотиком: з провідника, завантажень і месенджерів.", "3D files will open in Shybka with one tap: from the file manager, downloads and messengers."),
+    ("Торкніться STL або 3MF у провіднику", "Tap an STL or 3MF in the file manager"), ("Виберіть «Шибка»", "Choose Shybka"), ("Натисніть «Завжди»", "Tap Always"),
+    ("Android не питає? Файли вже відкриває інша програма. Скиньте це в її налаштуваннях: «Відкривати за замовчуванням».", "Android does not ask? Another app already opens these files. Reset it in that app's settings, under Open by default."),
+    ("Програми в налаштуваннях Android", "Apps in Android settings"),
+    ("Компактніше меню налаштувань: тема, проєкція, сітка, миша та вигляд при відкритті", "A more compact settings menu: theme, projection, grid, mouse and the view on opening"),
+    ("Режим «Лише модель»: панелі з'являються, коли курсор біля краю вікна", "Model only mode: panels appear when the cursor is near the window edge"),
+    ("Проєкція й сітка запам'ятовуються, а кнопки миші можна поміняти місцями", "Projection and grid are remembered, and mouse buttons can be swapped"),
+    // центр обертання й телефон
+    ("Звичайно", "Normal"),
+    ("Недокачаний або пошкоджений glTF більше не забирає всю пам'ять", "An incomplete or damaged glTF no longer uses up all memory"),
+    ("Файл завантажено не повністю або він пошкоджений", "The file is incomplete or damaged"),
+    ("Повз модель. Клацніть по ній", "That missed the model. Click on it"),
+    ("Центр: кут", "Center: corner"),
+    ("Центр: середина кола", "Center: middle of the circle"),
+    ("Центр: середина отвору", "Center: middle of the hole"),
+    ("Центр: вісь циліндра", "Center: cylinder axis"),
+    ("Центр: точка на поверхні", "Center: point on the surface"),
+    ("Центр обертання можна поставити вручну: клацанням або повзунками, з допоміжними сітками", "Place the rotation center by hand: click or use sliders, with helper grids"),
+    ("Подвійне клацання наближає місце, ще одне показує всю модель", "Double-click zooms to that spot, again fits the whole model"),
+    ("Подвійний дотик наближає, ще один показує всю модель", "Double tap zooms in, again shows the whole model"),
+    ("Клацніть кут, отвір чи грань. З Shift - без прилипання", "Click a corner, hole or face. Shift: no snapping"),
+    ("Посередині", "Middle"),
+    ("Поставити центр обертання вручну (R)", "Place the rotation center by hand (R)"),
+    ("Центр обертання стандартний", "Rotation center is back to default"),
+    ("Вручну", "Manual"),
+    ("Торкніться моделі: кута, отвору або грані", "Tap the model: a corner, hole or face"),
+    ("Деталі: {}", "Parts: {}"),
+    ("Центр обертання на вибір: звичайний, середина моделі або точка під курсором", "Choose the rotation center: normal, middle of the model or the point under the cursor"),
+    ("Модель стає рівно посередині: рахується її видимий обрис, а не габаритна коробка", "The model sits exactly in the middle: its visible outline is used, not the bounding box"),
+    ("Після зсуву й масштабу модель більше не тікає з екрана під час обертання", "The model no longer drifts off screen when rotating after a pan or zoom"),
+    ("Центр обертання", "Rotation center"),
+    ("Курсор", "Cursor"),
+    ("Місце, на яке ви зараз дивитеся", "The spot you are looking at"),
+    ("Завжди середина моделі", "Always the middle of the model"),
+    ("Точка, з якої почали тягнути", "The point where you started dragging"),
+    ("Уся модель", "Fit all"),
+    ("Центр", "Center"),
+    ("Проєкція", "Projection"),
+    ("Паралельна проєкція", "Parallel projection"),
+    ("Поворот зафіксовано. Авто - у «Ще»", "Rotation locked. Auto is under More"),
+    ("Під пальцем", "Under finger"),
+    ("Обертається довкола місця, на яке ви дивитеся", "Rotates around the spot you are looking at"),
+    ("Завжди обертається довкола середини моделі", "Always rotates around the middle of the model"),
+    ("Обертається довкола точки, якої торкнулися", "Rotates around the point you touch"),
+    ("Прибрати", "Remove"),
+    ("Довгий дотик лишає одну деталь", "Long press keeps only one part"),
+    ("Розміри", "Dimensions"),
+    ("Жести", "Gestures"),
+    ("Один палець обертає, два зсувають і масштабують", "One finger rotates, two move and zoom"),
+    ("Один дотик повз модель ховає кнопки", "One tap outside the model hides the buttons"),
+    ("Торкніться екрана, щоб повернути кнопки", "Tap the screen to bring the buttons back"),
+    ("Розріз", "Section"),
+    ("Лінійка", "Ruler"),
+    ("Інфо", "Info"),
+    ("Ще", "More"),
+    ("Файл", "File"),
+    ("Торкніться грані, ребра, отвору або кута", "Tap a face, edge, hole or corner"),
+    ("Тепер торкніться другого елемента", "Now tap the second element"),
+    ("Відкрийте 3D-модель", "Open a 3D model"),
+    ("STL, 3MF, OBJ, FBX та десятки інших", "STL, 3MF, OBJ, FBX and dozens more"),
+    ("Ребра", "Edges"),
+    ("Грані", "Faces"),
+    ("Сітка", "Mesh"),
+    ("Прозоро", "X-ray"),
+    ("Показати все", "Show all"),
+    ("Фарба", "Paint"),
+    ("Службові", "Helpers"),
+    ("Філаменти. Торкніться, щоб виділити", "Filaments. Tap to highlight"),
+    ("Екран", "Screen"),
+    ("Вертикально", "Portrait"),
+    ("Горизонтально", "Landscape"),
+    ("Модель", "Model"),
+    ("Як є", "As is"),
+    ("Поділитися", "Share"),
+    ("Зберегти", "Save"),
+    ("Відкрити в іншій програмі", "Open in another app"),
+    ("Знімок", "Picture"),
+    ("З фоном", "Background"),
+    ("Готую файл…", "Preparing the file…"),
+    ("Перспектива", "Perspective"),
+    ("Кольори", "Colors"),
+    ("Y вгору", "Y up"),
+    ("Тема", "Theme"),
+    ("Швидкість", "Speed"),
+    ("Не вдалося прочитати вибраний файл", "Could not read the selected file"),
+    ("Файл збережено", "File saved"),
+    ("Не вдалося зберегти файл", "Could not save the file"),
+    ("Немає програми для такого файлу", "No app can open this file"),
+    ("CAD-файли відкриватиме окрема програма «Шибка КАД»", "CAD files will open in a separate app, Shybka CAD"),
     // одиниці
     ("{} мм", "{} mm"), ("{} мм²", "{} mm²"), ("{} см²", "{} cm²"), ("{} см³", "{} cm³"), ("{} мс", "{} ms"), ("{} с", "{} s"),
     // верхній ряд
@@ -82,16 +188,6 @@ const WORDS: &[(&str, &str)] = &[
     ("Показати службові частини: від'ємні об'єми, модифікатори, підтримки", "Show helper parts: negative volumes, modifiers, supports"), ("Сховати службові частини", "Hide helper parts"), ("Від'ємний об'єм", "Negative volume"), ("Модифікатор", "Modifier"), ("Примусова підтримка", "Support enforcer"), ("Без підтримки", "Support blocker"), ("Клацніть, щоб виділити цей колір: решта стане прозорою.\nЩе раз - показати все.", "Click to highlight this colour: the rest turns see-through.\nClick again to show everything."), ("Зробити прозорим", "Make see-through"), ("Показати", "Show"),
     // що нового
     ("Що нового", "What's new"), ("Що нового в Shybka {}", "What's new in Shybka {}"), ("Зрозуміло", "Got it"), ("Нове", "New"), ("Змінено", "Changed"), ("Виправлено", "Fixed"),
-    ("Меню «Слайсер» для 3MF: фарба, філаменти, столи, від'ємні об'єми, модифікатори й підтримки", "Slicer menu for 3MF: paint, filaments, plates, negative volumes, modifiers and supports"),
-    ("Вибраний філамент лишається яскравим, решта стає прозорою", "The filament you pick stays bright while the rest turns see-through"),
-    ("Останні файли з прев'ю на стартовому екрані", "Recent files with previews on the start screen"), ("Розміри в дюймах: перемикач у лівій картці", "Sizes in inches: the switch is in the left card"),
-    ("Нижня панель: спершу інструменти, потім вигляд і сцена", "Bottom bar: tools first, then view and scene"),
-    ("Важкі й розфарбовані моделі рухаються плавніше, особливо на слабких комп'ютерах", "Heavy and painted models move more smoothly, especially on slower computers"),
-    ("Після зупинки повна якість повертається м'яко", "Full quality fades back in after you stop"),
-    ("Деякі пошкоджені 3MF, VRML і glTF більше не підвішують програму", "Some damaged 3MF, VRML and glTF files no longer freeze the app"),
-    ("На вирізаних у слайсері отворах немає зайвих смужок", "Holes cut in a slicer no longer show stray stripes"),
-    ("Поверхні різного кольору на одній висоті більше не мерехтять", "Surfaces of different colours at the same height no longer flicker"),
-    ("Кольори філаментів не зсуваються, якщо один із них не вказано", "Filament colours no longer shift when one of them is missing"),
     // останні файли
     ("Останні файли", "Recent files"), ("Плитками", "As tiles"), ("Списком", "As a list"), ("Не показувати й стерти список", "Do not show and clear the list"),
     // нижня панель
@@ -129,7 +225,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Підтримується лише звичайний текстовий OFF", "Only plain text OFF is supported"), ("Пошкоджений заголовок OFF", "Damaged OFF header"), ("Файл OFF обірваний", "The OFF file is cut short"), ("Архів 3MF пошкоджений", "The 3MF archive is damaged"),
     ("У 3MF немає моделі", "The 3MF has no model"), ("Надто складна структура 3MF", "The 3MF structure is too complex"), ("Модель надто велика", "The model is too large"), ("Архів AMF пошкоджений", "The AMF archive is damaged"), ("Помилка glTF: {}", "glTF error: {}"),
     ("Стиснений glTF ({}) не підтримується", "Compressed glTF ({}) is not supported"), ("Пошкоджені дані glTF", "Damaged glTF data"), ("Не знайдено файл «{}», який належить до цієї моделі", "Missing file “{}” that belongs to this model"), ("Файл glTF обірваний", "The glTF file is cut short"),
-    ("Для CAD-форматів потрібен файл shybka_cad.dll у теці програми", "CAD formats need shybka_cad.dll in the app folder"), ("Не вдалося розібрати файл: {}", "Could not parse the file: {}"), ("Це не текстовий файл VRML", "This is not a text VRML file"),
+    ("Для CAD-форматів потрібна бібліотека shybka_cad поруч із програмою", "CAD formats need the shybka_cad library next to the app"), ("Не вдалося розібрати файл: {}", "Could not parse the file: {}"), ("Це не текстовий файл VRML", "This is not a text VRML file"),
     ("Файл пошкоджений або має невідому будову", "The file is damaged or has an unknown structure"), ("Вміст файлу не схожий на жоден відомий формат CAD", "The contents do not match any known CAD format"), ("Вміст файлу не відповідає його розширенню", "The contents do not match the file extension"),
     ("Це збірка, деталі якої лежать в окремих файлах. Відкрийте самі деталі", "This is an assembly with parts in separate files. Open the parts themselves"), ("Форму цього файлу не вдалося побудувати", "Could not build the shape in this file"), ("У файлі не знайдено тіл, які можна показати", "No bodies to show were found in the file"),
     ("Відеокарта не прийняла модель: {}", "The graphics card did not accept the model: {}"), ("OpenGL недоступний", "OpenGL is not available"),
@@ -178,14 +274,14 @@ mod tests {
     fn everything_is_translated() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut miss = vec![];
-        for f in ["src/main.rs", "src/panels.rs", "src/recent.rs", "src/news.rs", "src/slicebar.rs", "src/update.rs", "src/slicer.rs", "crates/setup/src/main.rs", "crates/core/src/load.rs", "crates/core/src/feature.rs", "crates/core/src/formats.rs", "crates/core/src/assimp.rs", "crates/core/src/cad.rs", "crates/core/src/vrml.rs", "crates/cad/src/lib.rs", "crates/cad/src/read.rs"] {
+        for f in ["src/main.rs", "src/panels.rs", "src/recent.rs", "src/news.rs", "src/slicebar.rs", "src/phone.rs", "src/droid.rs", "src/update.rs", "src/slicer.rs", "crates/setup/src/main.rs", "crates/core/src/load.rs", "crates/core/src/feature.rs", "crates/core/src/formats.rs", "crates/core/src/assimp.rs", "crates/core/src/cad.rs", "crates/core/src/vrml.rs", "crates/cad/src/lib.rs", "crates/cad/src/read.rs"] {
             for s in literals(&std::fs::read_to_string(format!("{root}/{f}")).unwrap()) {
                 // `{e}`, `{x}` у рядках рушія відповідають `{}` у таблиці.
                 let mut k = String::new();
                 let mut skip = false;
                 for c in s.chars() { match c { '{' => { skip = true; k.push_str("{}") } '}' => skip = false, _ if skip => {}, _ => k.push(c) } }
                 // Ці слова не показуються: назви теми йдуть у файл налаштувань, назви столів порівнюються з файлом.
-                if ["Темна", "Нічна", "Світла", "Українська", "стіл", "стол", "OneDriveРобочий стіл"].contains(&k.as_str()) { continue; }
+                if ["Темна", "Нічна", "Світла", "Українська", "УКР", "стіл", "стол", "OneDriveРобочий стіл"].contains(&k.as_str()) { continue; }
                 if !table().contains_key(k.as_str()) { miss.push(format!("{f}: {k}")); }
             }
         }

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="model/stl"><comment>STL model</comment><glob pattern="*.stl"/></mime-type>
+  <mime-type type="model/3mf"><comment>3MF model</comment><glob pattern="*.3mf"/></mime-type>
+  <mime-type type="model/obj"><comment>OBJ model</comment><glob pattern="*.obj"/></mime-type>
+  <mime-type type="model/x-ply"><comment>PLY model</comment><glob pattern="*.ply"/></mime-type>
+  <mime-type type="model/x-off"><comment>OFF model</comment><glob pattern="*.off"/></mime-type>
+  <mime-type type="application/x-amf"><comment>AMF model</comment><glob pattern="*.amf"/></mime-type>
+  <mime-type type="model/gltf-binary"><comment>glTF binary model</comment><glob pattern="*.glb"/></mime-type>
+  <mime-type type="model/gltf+json"><comment>glTF model</comment><glob pattern="*.gltf"/></mime-type>
+  <mime-type type="model/step"><comment>STEP model</comment><glob pattern="*.step"/><glob pattern="*.stp"/><glob pattern="*.p21"/></mime-type>
+  <mime-type type="model/iges"><comment>IGES model</comment><glob pattern="*.iges"/><glob pattern="*.igs"/></mime-type>
+  <mime-type type="application/x-extension-fcstd"><comment>FreeCAD document</comment><glob pattern="*.fcstd"/><glob pattern="*.FCStd"/></mime-type>
+  <mime-type type="model/x-3dm"><comment>Rhino model</comment><glob pattern="*.3dm"/></mime-type>
+  <mime-type type="model/x-f3d"><comment>Fusion model</comment><glob pattern="*.f3d"/></mime-type>
+  <mime-type type="model/x-sldprt"><comment>SolidWorks part</comment><glob pattern="*.sldprt"/><glob pattern="*.SLDPRT"/></mime-type>
+  <mime-type type="model/x-ipt"><comment>Inventor part</comment><glob pattern="*.ipt"/></mime-type>
+  <mime-type type="model/x-catpart"><comment>CATIA part</comment><glob pattern="*.CATPart"/><glob pattern="*.catpart"/></mime-type>
+  <mime-type type="model/x-acis"><comment>ACIS model</comment><glob pattern="*.sat"/><glob pattern="*.sab"/></mime-type>
+  <mime-type type="model/vnd.usdz+zip"><comment>USDZ model</comment><glob pattern="*.usdz"/></mime-type>
+  <mime-type type="model/vnd.usd"><comment>USD model</comment><glob pattern="*.usd"/><glob pattern="*.usda"/><glob pattern="*.usdc"/></mime-type>
+  <mime-type type="model/x-fbx"><comment>FBX model</comment><glob pattern="*.fbx"/></mime-type>
+  <mime-type type="model/vnd.collada+xml"><comment>COLLADA model</comment><glob pattern="*.dae"/></mime-type>
+  <mime-type type="image/x-3ds"><comment>3D Studio model</comment><glob pattern="*.3ds"/></mime-type>
+  <mime-type type="model/x3d+xml"><comment>X3D model</comment><glob pattern="*.x3d"/></mime-type>
+  <mime-type type="model/vrml"><comment>VRML model</comment><glob pattern="*.wrl"/></mime-type>
+  <mime-type type="model/x-ifc"><comment>IFC model</comment><glob pattern="*.ifc"/></mime-type>
+</mime-info>

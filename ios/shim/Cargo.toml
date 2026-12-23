@@ -1,0 +1,12 @@
+# iOS не має того вікна, яке створює справжній eframe: його дає `ios/app/main.m`.
+# Тут лише ті самі назви, щоб код програми лишався спільним.
+[package]
+name = "eframe"
+version = "0.33.3"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+egui = { version = "0.33", default-features = false }
+egui_glow = { version = "0.33", default-features = false }
+glow = "0.16"

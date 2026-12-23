@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=shybka
+Exec=shybka --thumb %i %o %s
+MimeType=@MIME@

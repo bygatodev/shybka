@@ -37,10 +37,15 @@ pub fn bit(n: u8) -> u32 { if (1..=32).contains(&n) { 1 << (n - 1) } else { 0 } 
 pub fn slots(p: &Part) -> u32 { if p.mapped { p.vcol.iter().step_by(3).fold(bit(p.slot), |s, c| s | bit(c[3])) } else { bit(p.slot) } }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tool { Paint, Fils, Plates, Service }
+pub enum Tool { Paint, Fils, Plates, Service }
 
-/// Ширина нижньої панелі: 13 кнопок, два роздільники, поля.
-const MAIN: f32 = 468.0;
+/// Усі столи моделі з назвами; 0 - усі разом.
+pub fn plates(d: &Doc) -> Vec<(u16, String)> {
+    std::iter::once((0, tr("Усі столи").to_string())).chain(d.print.plates.iter().map(|(n, t)| (*n, plate_name(*n, t)))).chain(d.loose.then(|| (OFF, tr("Поза столами").to_string()))).collect()
+}
+
+/// Ширина нижньої панелі: 14 кнопок, два роздільники, поля.
+const MAIN: f32 = 502.0;
 /// Проміжок між нижньою панеллю та меню слайсера.
 const GAP: f32 = 3.0;
 /// Картка з двома кнопками; такі самі з обох країв верхнього ряду.
@@ -49,7 +54,7 @@ pub const SIDE: f32 = 78.0;
 const LABEL: f32 = 46.0;
 
 impl App {
-    fn tools(&self) -> Vec<Tool> {
+    pub fn tools(&self) -> Vec<Tool> {
         let Some(d) = &self.doc else { return vec![] };
         let mut v = vec![];
         if d.items.iter().any(|i| i.part.mapped) { v.push(Tool::Paint); }
@@ -135,8 +140,7 @@ impl App {
         let (Some(d), p) = (&self.doc, self.pal()) else { return };
         let mut pick = None;
         let now = self.view.plate;
-        let area = self.popup(ctx, bar, |ui| for (n, name) in std::iter::once((0, tr("Усі столи").to_string())).chain(d.print.plates.iter().map(|(n, t)| (*n, plate_name(*n, t))))
-            .chain(d.loose.then(|| (OFF, tr("Поза столами").to_string()))) {
+        let area = self.popup(ctx, bar, |ui| for (n, name) in plates(d) {
             let (r, resp) = ui.allocate_exact_size(vec2(172.0, 32.0), Sense::click());
             if n == now { ui.painter().rect_filled(r, 6.0, YELLOW); } else if resp.hovered() { ui.painter().rect_filled(r, 6.0, p.hover); }
             let ink = if n == now { ON_YELLOW } else { p.text };

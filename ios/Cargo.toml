@@ -1,0 +1,31 @@
+# Шибка для iPhone та iPad: той самий код із ../src і мобільний інтерфейс, а вікно й дотики дає `app/main.m`.
+[workspace]
+
+[package]
+name = "shybka-ios"
+version = "0.9.9"
+edition = "2021"
+authors = ["gato"]
+license = "Apache-2.0"
+
+[lib]
+name = "shybka"
+path = "../src/main.rs"
+crate-type = ["staticlib"]
+
+[features]
+default = ["mobile", "ios"]
+mobile = []
+ios = []
+
+[dependencies]
+shybka-core = { path = "../crates/core" }
+eframe = { path = "shim" }
+egui = { version = "0.33", default-features = false, features = ["bytemuck"] }
+glam = "0.30"
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+codegen-units = 16

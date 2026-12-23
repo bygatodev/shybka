@@ -1,0 +1,18 @@
+# shybka-key: ключ Android і підпис випусків на комп'ютері автора. Ключі нікуди не надсилаються.
+[workspace]
+
+[package]
+name = "shybka-key"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true
