@@ -67,6 +67,8 @@ pub fn check() -> Result<Option<Info>, &'static str> {
     Ok(newer(&raw))
 }
 
+/// Оновлення завантажує інсталятор для Windows. На Linux програму оновлюють пакунком або новим AppImage; `SHYBKA_UPDATE` - для перевірки.
+pub fn supported() -> bool { cfg!(windows) || std::env::var_os("SHYBKA_UPDATE").is_some() }
 fn dir() -> PathBuf { std::env::temp_dir().join("shybka-update") }
 /// Прибирає інсталятор попереднього оновлення.
 pub fn tidy() { let _ = std::fs::remove_dir_all(dir()); }

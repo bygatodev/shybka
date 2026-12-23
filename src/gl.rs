@@ -54,7 +54,23 @@ const SHADOW_FS: &str = r#"in vec2 q; out vec4 o; uniform sampler2D tex; uniform
 void main(){ float a=texture(tex,(q-at.xy)/at.w*.5+.5).r*.62; if(a<.004) discard; o=vec4(0,0,0,a); }"#;
 /// Перехід від полегшеного кадру до повного.
 const FADE_FS: &str = "in vec2 u; out vec4 o; uniform sampler2D tex; uniform float a; void main(){ o=vec4(texture(tex,u).rgb,a); }";
-const FADE_MS: f32 = 180.0;
+/// Згладжування країв готового кадру одним проходом: для руху, коли багаторазові вибірки вимкнено. `px` - розмір пікселя кадру.
+const SOFT_FS: &str = "in vec2 u; out vec4 o; uniform sampler2D tex; uniform vec2 px;
+float lum(vec3 c){ return dot(c,vec3(.299,.587,.114)); }
+void main(){
+  vec3 m=texture(tex,u).rgb;
+  float a=lum(texture(tex,u+vec2(-1.,-1.)*px).rgb), b=lum(texture(tex,u+vec2(1.,-1.)*px).rgb), c=lum(texture(tex,u+vec2(-1.,1.)*px).rgb), d=lum(texture(tex,u+vec2(1.,1.)*px).rgb), e=lum(m);
+  float lo=min(e,min(min(a,b),min(c,d))), hi=max(e,max(max(a,b),max(c,d)));
+  if(hi-lo<max(.04,hi*.1)){ o=vec4(m,1.); return; }
+  vec2 v=vec2((c+d)-(a+b),(a+c)-(b+d));
+  float k=1./(min(abs(v.x),abs(v.y))+max((a+b+c+d)*.03125,.0078));
+  v=clamp(v*k,-6.,6.)*px;
+  vec3 p=.5*(texture(tex,u-v/6.).rgb+texture(tex,u+v/6.).rgb);
+  vec3 q=p*.5+.25*(texture(tex,u-v*.5).rgb+texture(tex,u+v*.5).rgb);
+  float l=lum(q);
+  o=vec4(l<lo||l>hi?p:q,1.);
+}";
+const FADE_MS: f32 = 120.0;
 const SH_SIZE: i32 = 512;
 /// Ребра на чорних деталях.
 const LIGHT_EDGE: [f32; 3] = [0.43, 0.43, 0.44];
@@ -96,19 +112,41 @@ pub struct Frame {
     pub marks: std::sync::Arc<Marks>,
 }
 
-struct Buf { vao: glow::VertexArray, vbo: Vec<glow::Buffer>, n: i32, indexed: bool }
-struct GpuPart { body: Buf, lod: [Option<Buf>; 2], chunks: Vec<Chunk>, outward: bool, bounds: (Vec3, Vec3), lines: Option<Buf>, color: [f32; 3], dark: [bool; 2], vc: bool, mapped: bool, role: Role, /// Черга на спільній поверхні: більше число лежить нижче.
+struct Buf { vao: glow::VertexArray, vbo: Vec<glow::Buffer>, n: i32, indexed: bool, /// Відрізки сторін трикутників для мобільного OpenGL; складаються, коли вперше знадобляться.
+    wire: std::cell::Cell<Option<(glow::Buffer, i32)>> }
+struct GpuPart { body: Buf, lod: [Option<Buf>; 2], /// Розмір клітинки спрощених сіток.
+    cell: [f32; 2], chunks: Vec<Chunk>, outward: bool, bounds: (Vec3, Vec3), lines: Option<Buf>, color: [f32; 3], dark: [bool; 2], vc: bool, mapped: bool, role: Role, /// Черга на спільній поверхні: більше число лежить нижче.
     under: f32, tex: Option<glow::Texture> }
 
 impl GpuPart {
     /// Сітка потрібної грубості: 0 - повна, 1 - детальна спрощена, 2 - груба.
     fn level(&self, n: usize) -> &Buf { self.lod[..n].iter().rev().flatten().next().unwrap_or(&self.body) }
+    /// Найгрубіша сітка, у якій вершини зрушать на екрані не більше ніж на `err` пікселів. `h` - висота кадру.
+    fn within(&self, mvp: &Mat4, scale: f32, h: f32, err: f32) -> usize {
+        let (a, b) = self.bounds;
+        // Найближчий кут тіла: у перспективі там похибка найбільша.
+        let w = (0..8).map(|i| { let p = Vec3::new(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z }); (*mvp * p.extend(1.0)).w }).fold(f32::MAX, f32::min);
+        if w <= 0.0 || !w.is_finite() { return 0; }
+        fit_level(self.cell, scale * h * 0.5 / w, err)
+    }
 }
+/// `px` - скільки пікселів в одиниці довжини. Клітинка вдвічі більша за справжнє зрушення: вершина зсувається щонайбільше до її середини.
+fn fit_level(cell: [f32; 2], px: f32, err: f32) -> usize { (0..2).rev().find(|i| cell[*i] > 0.0 && cell[*i] * px * 0.5 <= err).map_or(0, |i| i + 1) }
+
+/// Як вибрати грубість сітки: на комп'ютері за сходинкою, на телефоні за похибкою на екрані, у пікселях.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Detail { Step(usize), Pixels(f32) }
 
 /// Програма шейдера з адресами параметрів: шукати їх за назвою щокадру дорого.
 struct Prog { id: glow::Program, loc: HashMap<String, glow::UniformLocation> }
 
-pub struct Renderer { mesh: Prog, grid: Prog, empty: glow::VertexArray, parts: Vec<GpuPart>, textures: Vec<glow::Texture>, fade: Prog,
+pub struct Renderer { mesh: Prog, /// Без `discard`: відеокарта телефона тоді не рахує закритих пікселів.
+    fast: Prog, /// Кадри, які відеокарта ще малює.
+    fences: Vec<Fence>, /// Палець на екрані: повний кадр трохи зачекає.
+    hold: bool, /// Коли малювали вікно минулого разу й чи рухалася тоді модель.
+    #[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+    ticked: Instant, moved: bool, pace: Pace, /// Розмір вікна, для якого намальовано кадр.
+    window: (i32, i32), grid: Prog, empty: glow::VertexArray, parts: Vec<GpuPart>, textures: Vec<glow::Texture>, fade: Prog, soft: Prog,
     cap: Prog, sh_make: Prog, sh_blur: Prog, sh_draw: Prog, sh: [(glow::Texture, glow::Framebuffer); 2], sh_key: Option<(Mat4, Vec<bool>)>,
     marks: (u64, Vec<(Buf, f32)>),
     /// Повна якість і полегшений кадр для руху.
@@ -119,10 +157,52 @@ pub struct Renderer { mesh: Prog, grid: Prog, empty: glow::VertexArray, parts: V
     quality: u8,
     /// Назва відеокарти.
     pub card: String }
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+/// Стежить за плавністю руху на телефоні й вибирає сходинку з `ES_TIERS`.
+struct Pace { tier: usize, slow: u32, calm: u32, patience: u32, /// Останні кадри та найкраща середня швидкість: за нею видно частоту екрана.
+    last: [f32; 4], n: usize, best: f32 }
+impl Default for Pace { fn default() -> Self { Pace { tier: 1, slow: 0, calm: 0, patience: 90, last: [0.0; 4], n: 0, best: 16.7 } } }
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+impl Pace {
+    fn step(&mut self, ms: f32, fast: bool) {
+        // Відкрили меню чи прийшов дзвінок: це не швидкість малювання.
+        if !(0.5..400.0).contains(&ms) { return; }
+        self.last[self.n % 4] = ms;
+        self.n += 1;
+        let mean = if self.n < 4 { ms } else { self.last.iter().sum::<f32>() * 0.25 };
+        if self.n >= 4 { self.best = self.best.min(mean.max(6.0)); }
+        // «Швидко» тримає рух плавнішим, але не вимагає від екрана більше, ніж він уміє.
+        let limit = (self.best * 1.35).max(if fast { 13.0 } else { 20.0 });
+        if ms > limit {
+            self.slow += if ms > limit * 2.5 { 2 } else { 1 };
+            self.calm = 0;
+            if self.slow < 4 { return; }
+            self.slow = 0;
+            self.patience = (self.patience * 2).min(240);
+            self.tier = (self.tier + if mean > limit * 4.0 { 3 } else if mean > limit * 2.0 { 2 } else { 1 }).min(ES_TIERS.len() - 1);
+        } else {
+            self.slow = self.slow.saturating_sub(1);
+            self.calm += 1;
+            if self.calm > self.patience && self.tier > 1 { (self.tier, self.calm) = (self.tier - 1, 0); }
+        }
+    }
+}
+/// Позначка в черзі відеокарти.
+struct Fence(glow::Fence);
+// SAFETY: це лише номер об'єкта OpenGL, і користується ним тільки потік малювання.
+unsafe impl Send for Fence {}
 /// Згладжений буфер сцени та його готова копія.
 struct Target { size: (i32, i32), samples: i32, ms: glow::Framebuffer, out: glow::Framebuffer, rb: [glow::Renderbuffer; 2], tex: glow::Texture }
 /// Сходинки якості під час руху: згладжування, частка роздільності, грубість сітки. Перша - повна якість.
 /// Спершу віддаємо те, чого не видно; груба сітка й великі пікселі - лише коли інакше рух смикається.
+/// Те саме для телефона: згладжування, скільки пікселів малювати (млн), похибка спрощеної сітки в пікселях.
+/// У телефона дрібні пікселі й повільна пам'ять, тож у русі згладжування робить один прохід по готовому кадру.
+const ES_TIERS: [(i32, f32, f32); 6] = [(4, 3.2, 0.0), (0, 2.4, 0.7), (0, 1.8, 1.0), (0, 1.35, 1.6), (0, 1.0, 2.6), (0, 0.75, 5.0)];
+/// Як малювати на телефоні. Після зупинки модель завжди повна; лише в надважких сценах менше пікселів, щоб телефон не завмирав.
+/// Судимо за кількістю трикутників: час першого кадру випадковий, бо все ще прокидається.
+fn es_plan(tier: usize, tris: i64) -> (i32, f32, f32) {
+    match tier { 0 if tris > 6_000_000 => (0, 1.7, 0.0), 0 if tris > 2_000_000 => (2, 2.4, 0.0), t => ES_TIERS[t] }
+}
 const TIERS: [(i32, f32, usize); 6] = [(4, 1.0, 0), (2, 1.0, 0), (2, 1.0, 1), (2, 0.75, 1), (0, 0.66, 2), (0, 0.5, 2)];
 
 unsafe fn drop_target(gl: &glow::Context, t: &Target) {
@@ -136,7 +216,9 @@ unsafe fn target(gl: &glow::Context, slot: &mut Option<Target>, size: (i32, i32)
     if slot.as_ref().is_some_and(|t| t.size == size && t.samples == samples) { return true; }
     if let Some(t) = slot.take() { drop_target(gl, &t); }
     let (Ok(ms), Ok(out), Ok(a), Ok(b), Ok(c)) = (gl.create_framebuffer(), gl.create_framebuffer(), gl.create_renderbuffer(), gl.create_renderbuffer(), gl.create_texture()) else { return false };
-    for (r, k, fmt) in [(a, samples, glow::RGBA8), (b, samples, glow::DEPTH24_STENCIL8)] {
+    // Без згладжування проміжний буфер кольору не потрібен.
+    let direct = samples == 0;
+    for (r, k, fmt) in [(a, samples, glow::RGBA8), (b, samples, glow::DEPTH24_STENCIL8)].into_iter().skip(direct as usize) {
         gl.bind_renderbuffer(glow::RENDERBUFFER, Some(r));
         gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, k, fmt, size.0, size.1);
     }
@@ -147,7 +229,8 @@ unsafe fn target(gl: &glow::Context, slot: &mut Option<Target>, size: (i32, i32)
     for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] { gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32); }
     gl.bind_texture(glow::TEXTURE_2D, None);
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ms));
-    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(a));
+    if direct { gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(c), 0); }
+    else { gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(a)); }
     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(b));
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out));
     gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(c), 0);
@@ -224,7 +307,7 @@ unsafe fn buffer(gl: &glow::Context, pos: &[[f32; 3]], idx: &[u32], col: &[[u8; 
     }
     gl.bind_vertex_array(None);
     gl.bind_buffer(glow::ARRAY_BUFFER, None);
-    Ok(Buf { vao, vbo, n: if idx.is_empty() { pos.len() } else { idx.len() } as i32, indexed: !idx.is_empty() })
+    Ok(Buf { vao, vbo, n: if idx.is_empty() { pos.len() } else { idx.len() } as i32, indexed: !idx.is_empty(), wire: Default::default() })
 }
 /// Інший список трикутників на вже завантажених вершинах.
 unsafe fn reindex(gl: &glow::Context, of: &Buf, idx: &[u32]) -> Result<Buf, String> {
@@ -238,7 +321,7 @@ unsafe fn reindex(gl: &glow::Context, of: &Buf, idx: &[u32]) -> Result<Buf, Stri
     gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(idx), glow::STATIC_DRAW);
     gl.bind_vertex_array(None);
     gl.bind_buffer(glow::ARRAY_BUFFER, None);
-    Ok(Buf { vao, vbo: vec![b], n: idx.len() as i32, indexed: true })
+    Ok(Buf { vao, vbo: vec![b], n: idx.len() as i32, indexed: true, wire: Default::default() })
 }
 /// Чи може коробка тіла потрапити в кадр.
 fn in_view(m: &Mat4, b: (Vec3, Vec3)) -> bool {
@@ -257,11 +340,39 @@ unsafe fn texture(gl: &glow::Context, t: &Texture) -> Result<glow::Texture, Stri
 }
 unsafe fn free(gl: &glow::Context, b: Buf) {
     gl.delete_vertex_array(b.vao);
+    if let Some((w, _)) = b.wire.get() { gl.delete_buffer(w); }
     for v in b.vbo { gl.delete_buffer(v); }
 }
 unsafe fn draw(gl: &glow::Context, b: &Buf, kind: u32) {
     gl.bind_vertex_array(Some(b.vao));
     if b.indexed { gl.draw_elements(kind, b.n, glow::UNSIGNED_INT, 0) } else { gl.draw_arrays(kind, 0, b.n) }
+}
+
+/// Сітка трикутників там, де немає `polygon_mode`: малюємо самі сторони.
+unsafe fn draw_wire(gl: &glow::Context, b: &Buf) {
+    gl.bind_vertex_array(Some(b.vao));
+    let own = b.vbo.last().copied().filter(|_| b.indexed);
+    if b.wire.get().is_none() {
+        let tris: Vec<u32> = if own.is_some() {
+            // Список трикутників лишився тільки у відеопам'яті.
+            let size = b.n as usize * 4;
+            let p = gl.map_buffer_range(glow::ELEMENT_ARRAY_BUFFER, 0, size as i32, glow::MAP_READ_BIT);
+            if p.is_null() { gl.bind_vertex_array(None); return; }
+            let v = std::slice::from_raw_parts(p as *const u32, b.n as usize).to_vec();
+            gl.unmap_buffer(glow::ELEMENT_ARRAY_BUFFER);
+            v
+        } else { (0..b.n as u32).collect() };
+        let lines: Vec<u32> = tris.chunks_exact(3).flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect();
+        let Ok(w) = gl.create_buffer() else { return };
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(w));
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&lines), glow::STATIC_DRAW);
+        b.wire.set(Some((w, lines.len() as i32)));
+    }
+    if let Some((w, n)) = b.wire.get() {
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(w));
+        gl.draw_elements(glow::LINES, n, glow::UNSIGNED_INT, 0);
+    }
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, own);
 }
 
 /// Кольори для показу; номер філамента лишається.
@@ -284,11 +395,15 @@ impl Renderer {
                 Ok((tex, fbo))
             };
             let sh = [make()?, make()?];
+            // Прозорі пікселі й так нічого не міняють, а `discard` на телефоні дорогий.
+            let es = gl.version().is_embedded;
+            let smooth = |s: &str| if es { s.replace("if(o.a<.004) discard;", "").replace("if(a<.004) discard;", "") } else { s.to_string() };
             gl.bind_framebuffer(glow::FRAMEBUFFER, old);
             gl.bind_texture(glow::TEXTURE_2D, None);
             Ok(Renderer {
-                mesh: program(gl, VS, FS)?, grid: program(gl, GRID_VS, GRID_FS)?, empty: gl.create_vertex_array()?, parts: vec![], textures: vec![], fade: program(gl, BLUR_VS, FADE_FS)?, fading: false, full: 0.0,
-                cap: program(gl, CAP_VS, CAP_FS)?, sh_make: program(gl, SH_VS, SH_FS)?, sh_blur: program(gl, BLUR_VS, BLUR_FS)?, sh_draw: program(gl, GRID_VS, SHADOW_FS)?, sh, sh_key: None,
+                mesh: program(gl, VS, FS)?, fast: program(gl, VS, &FS.lines().filter(|l| !l.contains("discard")).collect::<Vec<_>>().join("\n"))?, fences: vec![], hold: false, ticked: Instant::now(), moved: false, pace: Pace::default(), window: (0, 0),
+                grid: program(gl, GRID_VS, &smooth(GRID_FS))?, empty: gl.create_vertex_array()?, parts: vec![], textures: vec![], fade: program(gl, BLUR_VS, FADE_FS)?, soft: program(gl, BLUR_VS, SOFT_FS)?, fading: false, full: 0.0,
+                cap: program(gl, CAP_VS, CAP_FS)?, sh_make: program(gl, SH_VS, SH_FS)?, sh_blur: program(gl, BLUR_VS, BLUR_FS)?, sh_draw: program(gl, GRID_VS, &smooth(SHADOW_FS))?, sh, sh_key: None,
                 marks: (0, vec![]), targets: [None, None], shown: 0, last: None, drawn: Instant::now(), tier: 0, slow: 0, calm: 0, patience: 15,
                 es: gl.version().is_embedded, stats: std::env::var_os("SHYBKA_STATS").is_some(), quality: 1,
                 card: gl.get_parameter_string(glow::RENDERER),
@@ -304,6 +419,8 @@ impl Renderer {
     pub fn set(&mut self, gl: &glow::Context, parts: &[std::sync::Arc<Part>]) -> Result<(), String> {
         self.clear(gl);
         self.tier = 0;
+        self.pace = Pace { best: self.pace.best, ..Pace::default() };
+        self.tier = self.pace.tier * self.es as usize;
         self.patience = 15;
         // Спільна картинка кількох частин іде на відеокарту один раз.
         let mut known: HashMap<*const Texture, glow::Texture> = HashMap::new();
@@ -326,7 +443,7 @@ impl Renderer {
                 } }),
                 None => None,
             };
-            self.parts.push(GpuPart { body, lod: [None, None], chunks: vec![], outward: false, bounds: shybka_core::mesh::bounds(p), lines: None, color, dark: [plain, dark], vc: !p.vcol.is_empty(), mapped: p.mapped, role: p.role, under: 0.0, tex });
+            self.parts.push(GpuPart { body, lod: [None, None], cell: [0.0; 2], chunks: vec![], outward: false, bounds: shybka_core::mesh::bounds(p), lines: None, color, dark: [plain, dark], vc: !p.vcol.is_empty(), mapped: p.mapped, role: p.role, under: 0.0, tex });
         }
         // Поверхні різних кольорів на одній висоті мерехтіли б. Як і в слайсері, зверху та частина, що у списку пізніше.
         let (mut n, mut last) = (0.0f32, None);
@@ -348,6 +465,7 @@ impl Renderer {
             for (b, l) in g.lod.iter_mut().zip(lod).filter(|x| !x.1.idx.is_empty()) {
                 *b = if l.pos.is_empty() { reindex(gl, &g.body, &l.idx) } else { buffer(gl, &l.pos, &l.idx, &tint(&l.vcol), &[]) }.ok();
             }
+            g.cell = [lod[0].cell, lod[1].cell];
             g.chunks = chunks;
             if !lines.is_empty() { g.lines = buffer(gl, lines, &[], &[], &[]).ok(); }
         }
@@ -394,57 +512,110 @@ impl Renderer {
     /// Під час руху якість підлаштовується під відеокарту. Відповідь - через скільки мілісекунд намалювати ще раз:
     /// спрощений кадр після зупинки м'яко змінюється повним.
     pub fn show(&mut self, gl: &glow::Context, f: &Frame, at: [i32; 4]) -> Option<u64> {
-        let [x, y, w, h] = at;
-        if w < 1 || h < 1 { return None; }
+        if !self.prepare(gl, f, (at[2], at[3])) { return None; }
+        let r = self.present(gl, at);
+        if self.stats { let e = unsafe { gl.get_error() }; if e != glow::NO_ERROR { eprintln!("помилка OpenGL {e:#x}"); } }
+        r
+    }
+    /// Малює сцену у власний буфер, якщо щось змінилося. На телефоні викликається ще до панелей:
+    /// інакше відеокарта двічі переганяла б увесь екран через пам'ять.
+    pub fn prepare(&mut self, gl: &glow::Context, f: &Frame, (w, h): (i32, i32)) -> bool {
+        if w < 1 || h < 1 { return false; }
         unsafe {
             let screen = bound(gl);
             let idle = self.drawn.elapsed().as_millis();
             let changed = self.last.as_ref() != Some(f);
-            let resized = self.targets[0].as_ref().is_none_or(|t| t.size != (w, h));
+            // Повний кадр на телефоні буває менший за вікно, тож порівнюємо з розміром вікна, а не буфера.
+            let resized = self.window != (w, h);
+            self.window = (w, h);
             let moving = changed && self.last.as_ref().is_some_and(|l| l.view != f.view || idle < 250);
-            let settle = !changed && !resized && self.shown == 1 && idle >= self.wait() as u128;
+            let settle = !changed && !resized && self.shown == 1 && idle >= self.wait() as u128 ;
             if changed || resized || settle {
                 // Нова або щойно уточнена модель: заздалегідь міряємо повний кадр, щоб уже перший рух був плавним.
                 let fresh = self.last.is_none();
                 if fresh { gl.finish(); }
-                let tier = match (moving, self.quality) { (false, _) | (_, 2) => 0, (_, 0) => self.tier.max(1), _ => self.tier };
-                let (mut samples, scale, _) = TIERS[tier];
-                if self.quality == 0 { samples = samples.min(2); }
+                if self.es { if moving { self.drain(gl); } else { for s in self.fences.drain(..) { gl.delete_sync(s.0); } } }
+                let tier = match (moving, self.quality) { (false, _) | (_, 2) => 0, (_, 0) => self.tier.max(1), _ => self.tier.max(self.es as usize) };
+                let (mut samples, mut scale, step) = TIERS[tier];
+                let mut lod = Detail::Step(step);
+                if self.es {
+                    let tris = self.parts.iter().zip(&f.visible).filter(|x| *x.1).map(|x| x.0.body.n as i64 / 3).sum::<i64>();
+                    let (s, mpx, err) = es_plan(tier, tris);
+                    (samples, scale, lod) = (s, (mpx * 1e6 / (w as f32 * h as f32)).sqrt().min(1.0), Detail::Pixels(err));
+                } else if self.quality == 0 { samples = samples.min(2); }
                 let slot = (tier > 0) as usize;
                 let size = if scale < 1.0 { (((w as f32 * scale) as i32).max(1), ((h as f32 * scale) as i32).max(1)) } else { (w, h) };
-                if !target(gl, &mut self.targets[slot], size, samples) { gl.bind_framebuffer(glow::FRAMEBUFFER, screen); return None; }
+                if !target(gl, &mut self.targets[slot], size, samples) { self.window = (0, 0); gl.bind_framebuffer(glow::FRAMEBUFFER, screen); return false; }
                 let (ms, out) = self.targets[slot].as_ref().map(|t| (t.ms, t.out)).unwrap();
                 let t = Instant::now();
                 gl.disable(glow::SCISSOR_TEST);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ms));
                 gl.viewport(0, 0, size.0, size.1);
-                self.draw(gl, f, tier);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(ms));
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(out));
-                gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-                if moving || settle || fresh || self.stats {
+                self.draw(gl, f, lod, size.1 as f32);
+                if samples > 0 {
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(ms));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(out));
+                    gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                }
+                if self.es {
+                    // Глибина й вибірки більше не потрібні: не змушуємо телефон записувати їх у пам'ять.
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ms));
+                    gl.invalidate_framebuffer(glow::FRAMEBUFFER, if samples > 0 { &[glow::DEPTH_STENCIL_ATTACHMENT, glow::COLOR_ATTACHMENT0] } else { &[glow::DEPTH_STENCIL_ATTACHMENT] });
+                    if moving { if let Ok(s) = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) { self.fences.push(Fence(s)); } }
+                }
+                // Телефон чекати на відеокарту не може: вона малює наступний кадр, поки готується цей.
+                if fresh || self.stats || !self.es && (moving || settle) {
                     gl.finish();
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
                     if self.stats { eprintln!("кадр {ms:.1} мс, якість {tier}{}", if moving { ", рух" } else { "" }); }
-                    if moving { self.adapt(ms); }
+                    if moving && !self.es { self.adapt(ms); }
                     if tier == 0 { self.full = ms; }
-                    if fresh && !moving && self.quality < 2 { (self.tier, self.slow, self.calm) = (self.needed(ms), 0, 0); }
+                    // На телефоні перший кадр завжди повільний, бо все ще прокидається: про плавність судить лише `pace`.
+                    if fresh && !moving && self.quality < 2 { (self.tier, self.slow, self.calm) = (if self.es { self.pace.tier } else { self.needed(ms) }, 0, 0); }
                     // Кадр після зупинки повний: якщо він швидкий (скажімо, модель наблизили), рухаємо далі в повній якості.
-                    if settle && ms < self.limit() * 0.75 { (self.tier, self.slow, self.patience) = (0, 0, 15); }
+                    if settle && !self.es && ms < self.limit() * 0.75 { (self.tier, self.slow, self.patience) = (0, 0, 15); }
                 }
                 self.shown = slot;
+                self.moved = moving;
                 self.fading = settle && self.targets[1].is_some();
                 self.last = Some(f.clone());
                 self.drawn = Instant::now();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
             }
+        }
+        true
+    }
+    /// Кладе готовий кадр у вікно.
+    fn present(&mut self, gl: &glow::Context, [x, y, w, h]: [i32; 4]) -> Option<u64> {
+        unsafe {
+            let screen = bound(gl);
             // Поки триває перехід, знизу лежить полегшений кадр, а повний проступає поверх.
             let k = if self.fading { self.drawn.elapsed().as_secs_f32() * 1000.0 / FADE_MS } else { 1.0 };
             if k >= 1.0 { self.fading = false; }
             let Some(t) = &self.targets[if self.fading { 1 } else { self.shown }] else { return None };
+            gl.disable(glow::SCISSOR_TEST);
+            let soft = t.samples == 0;
+            if self.es || soft {
+                // Копіювання буферів посеред кадру на телефоні дороге, звичайна картинка - ні.
+                gl.viewport(x, y, w, h);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.disable(glow::BLEND);
+                let p = if soft { &self.soft } else { &self.fade };
+                gl.use_program(Some(p.id));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+                if soft { gl.uniform_2_f32(p.loc.get("px"), 1.0 / t.size.0 as f32, 1.0 / t.size.1 as f32); } else { gl.uniform_1_f32(p.loc.get("a"), 1.0); }
+                gl.bind_vertex_array(Some(self.empty));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.bind_vertex_array(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.use_program(None);
+            } else {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(t.out));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
-            gl.disable(glow::SCISSOR_TEST);
             gl.blit_framebuffer(0, 0, t.size.0, t.size.1, x, y, x + w, y + h, glow::COLOR_BUFFER_BIT, if t.size == (w, h) { glow::NEAREST } else { glow::LINEAR });
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
             if let Some(full) = self.targets[0].as_ref().filter(|_| self.fading) {
                 gl.viewport(x, y, w, h);
@@ -466,7 +637,10 @@ impl Renderer {
         if self.fading { Some(0) } else { (self.shown == 1).then_some(self.wait() + 10) }
     }
     /// Пауза перед повним кадром. Якщо він довгий, чекаємо довше: коротка зупинка посеред руху не має смикати.
-    fn wait(&self) -> u64 { (120.0 + self.full * 0.6).min(450.0) as u64 }
+    fn wait(&self) -> u64 { 
+        // Палець завмер, але ще на екрані: чекаємо трохи довше, щоб не заважати повільному руху.
+        if self.es { return 90 + if self.hold { 120 } else { 0 }; }
+        (120.0 + self.full * 0.6).min(450.0) as u64 }
     /// На скільки сходинок треба спуститися, якщо кадр малювався стільки.
     fn needed(&self, ms: f32) -> usize {
         let r = ms / self.limit();
@@ -477,6 +651,7 @@ impl Renderer {
     pub fn set_quality(&mut self, q: u8) {
         if self.quality == q { return; }
         (self.quality, self.tier, self.slow, self.patience, self.last) = (q, 0, 0, 15, None);
+        self.pace = Pace { best: self.pace.best, ..Pace::default() };
     }
     /// Знімок сцени без панелей: RGBA згори вниз.
     pub fn snapshot(&mut self, gl: &glow::Context, f: &Frame, size: (i32, i32)) -> Option<Vec<u8>> {
@@ -492,7 +667,7 @@ impl Renderer {
                 let t = slot.as_ref().unwrap();
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.ms));
                 gl.viewport(0, 0, size.0, size.1);
-                self.draw(gl, f, 0);
+                self.draw(gl, f, Detail::Step(0), 0.0);
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(t.ms));
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(t.out));
                 gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
@@ -521,6 +696,29 @@ impl Renderer {
         let k = (unsafe { gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE) } as f32 / size.0.max(size.1) as f32).min(1.0);
         ((size.0 as f32 * k) as i32, (size.1 as f32 * k) as i32)
     }
+    /// Викликати раз на кадр вікна на телефоні. Поки палець на екрані й модель рухається, вікно малюється безперервно,
+    /// тож проміжок між кадрами - це справжня швидкість телефона, а не те, як рухається палець.
+    #[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+    pub fn beat(&mut self, hold: bool) {
+        let gap = self.ticked.elapsed().as_secs_f32() * 1000.0;
+        self.ticked = Instant::now();
+        if std::mem::take(&mut self.moved) && hold && self.hold && self.es {
+            self.pace.step(gap, self.quality == 0);
+            self.tier = self.pace.tier;
+        }
+        self.hold = hold;
+    }
+    /// Чи малювати вікно безперервно: модель щойно рухалася під пальцем.
+    #[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+    pub fn lively(&self) -> bool { self.es && self.hold && self.drawn.elapsed().as_millis() < 250 }
+    /// Черга з кількох кадрів відчувалась би як запізнення за пальцем: більше двох не накопичуємо.
+    unsafe fn drain(&mut self, gl: &glow::Context) {
+        while self.fences.len() >= 2 {
+            let Fence(s) = self.fences.remove(0);
+            gl.client_wait_sync(s, glow::SYNC_FLUSH_COMMANDS_BIT, 200_000_000);
+            gl.delete_sync(s);
+        }
+    }
     /// Довгі кадри знижують якість руху, стабільно короткі повертають.
     fn adapt(&mut self, ms: f32) {
         if ms > self.limit() {
@@ -538,7 +736,7 @@ impl Renderer {
             if self.calm > self.patience && self.tier > 0 { self.tier -= 1; self.calm = 0; }
         }
     }
-    fn draw(&mut self, gl: &glow::Context, f: &Frame, tier: usize) {
+    fn draw(&mut self, gl: &glow::Context, f: &Frame, detail: Detail, height: f32) {
         unsafe {
             if let Some((at, h)) = f.shadow { self.bake_shadow(gl, f, at, h); }
             gl.disable(glow::BLEND);
@@ -552,7 +750,8 @@ impl Renderer {
             let v3 = |p: &Prog, n: &str, v: [f32; 3]| gl.uniform_3_f32(p.loc.get(n), v[0], v[1], v[2]);
             let v4 = |p: &Prog, n: &str, v: Vec4| gl.uniform_4_f32(p.loc.get(n), v.x, v.y, v.z, v.w);
             let b1 = |p: &Prog, n: &str, v: bool| gl.uniform_1_i32(p.loc.get(n), v as i32);
-            let p = &self.mesh;
+            let p = if f.cut.is_none() && f.hide == 0 { &self.fast } else { &self.mesh };
+            let mesh = p.id;
             gl.use_program(Some(p.id));
             m4(p, "model", &f.model);
             m4(p, "view", &f.view);
@@ -569,12 +768,13 @@ impl Renderer {
             let shown = || self.parts.iter().zip(&seen).filter(|x| *x.1).map(|x| x.0);
             // Частково сховане тіло вже не замкнене: видно його зсередини, а ребра висіли б у повітрі.
             let whole = || self.parts.iter().zip(seen.iter().zip(&f.partial)).filter(|x| *x.1 .0 && !*x.1 .1).map(|x| x.0);
-            let level = TIERS[tier].2;
             // Ребра в русі малюємо, лише поки їх небагато на всю сцену.
-            let edges = level == 0 || shown().filter_map(|g| g.lines.as_ref()).map(|l| l.n as i64).sum::<i64>() < 400_000;
+            let full = matches!(detail, Detail::Step(0)) || detail == Detail::Pixels(0.0);
+            fn body_of<'a>(g: &'a GpuPart, d: Detail, mvp: &Mat4, scale: f32, h: f32) -> &'a Buf { g.level(match d { Detail::Step(n) => n, Detail::Pixels(e) if e <= 0.0 => 0, Detail::Pixels(e) => g.within(mvp, scale, h, e) }) }
+            let edges = full || shown().filter_map(|g| g.lines.as_ref()).map(|l| l.n as i64).sum::<i64>() < if self.es { 300_000 } else { 400_000 };
             // Повну важку сітку малюємо шматками, лише ті, що в кадрі.
             let solid = |g: &GpuPart, kind: u32| {
-                let b = g.level(level);
+                let b = body_of(g, detail, &mvp, f.proj.y_axis.y, height);
                 if !std::ptr::eq(b, &g.body) || g.chunks.is_empty() { return draw(gl, b, kind); }
                 gl.bind_vertex_array(Some(b.vao));
                 let (mut from, mut to) = (0, 0);
@@ -620,7 +820,7 @@ impl Renderer {
                 gl.bind_vertex_array(Some(self.empty));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
-            gl.use_program(Some(self.mesh.id)); };
+            gl.use_program(Some(mesh)); };
             let gray = DEFAULT_COLOR.map(|c| c as f32 / 255.0);
             let alpha = if f.mode == Mode::Xray { 0.22 } else { 1.0 };
             if f.mode == Mode::Xray {
@@ -704,12 +904,11 @@ impl Renderer {
                 gl.disable(glow::BLEND);
             }
             if f.mode == Mode::Wire {
-                // У мобільному OpenGL ліній із трикутників немає: з'єднуємо вершини ламаною.
                 if !self.es { gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE); }
                 for g in shown() {
                     b1(p, "masked", g.mapped && f.paint && f.hide != 0);
                     v4(p, "color", Vec3::from(if f.gray { gray } else if g.dark[0] { LIGHT_EDGE } else { g.color }).extend(1.0));
-                    solid(g, if self.es { glow::LINE_STRIP } else { glow::TRIANGLES });
+                    if self.es { draw_wire(gl, body_of(g, detail, &mvp, f.proj.y_axis.y, height)) } else { solid(g, glow::TRIANGLES) }
                 }
                 if !self.es { gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL); }
                 b1(p, "masked", false);
@@ -735,8 +934,8 @@ impl Renderer {
                     if g.tex.is_some() { gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, g.tex); }
                     if cull && g.outward && !part { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
                     v4(p, "color", Vec3::from(if f.gray { gray } else { g.color }).extend(0.13));
-                    draw(gl, g.level(level), glow::TRIANGLES);
-                    if let Some(l) = g.lines.as_ref().filter(|l| level == 0 || l.n < 400_000) {
+                    draw(gl, body_of(g, detail, &mvp, f.proj.y_axis.y, height), glow::TRIANGLES);
+                    if let Some(l) = g.lines.as_ref().filter(|l| full || l.n < 400_000) {
                         b1(p, "flatc", true);
                         b1(p, "masked", false);
                         // Ребро кольору деталі, світліше на темному тлі й темніше на світлому: чорне на прозорому губиться.
@@ -764,8 +963,8 @@ impl Renderer {
                         b1(p, "flatc", false);
                         if g.outward { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
                         v4(p, "color", Vec3::from(col).extend(a));
-                        draw(gl, g.level(level), glow::TRIANGLES);
-                        if let Some(l) = g.lines.as_ref().filter(|l| level == 0 || l.n < 400_000) {
+                        draw(gl, body_of(g, detail, &mvp, f.proj.y_axis.y, height), glow::TRIANGLES);
+                        if let Some(l) = g.lines.as_ref().filter(|l| full || l.n < 400_000) {
                             b1(p, "flatc", true);
                             v4(p, "color", if f.bg[1] < 0.5 { Vec3::from(col).lerp(Vec3::ONE, 0.25) } else { Vec3::from(col) * 0.5 }.extend(a * 1.6));
                             draw(gl, l, glow::LINES);
@@ -782,5 +981,40 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+fn still_frame_is_never_simplified() {
+        for tris in [1_000, 300_000, 3_000_000, 50_000_000] { assert_eq!(es_plan(0, tris).2, 0.0); }
+        for t in 1..6 { assert!(ES_TIERS[t].1 < ES_TIERS[t - 1].1 && ES_TIERS[t].2 > ES_TIERS[t - 1].2); }
+    }
+    #[test]
+    fn mesh_is_simplified_only_when_unseen() {
+        // Клітинка 1 і 2 мм. Здалеку вистачає грубої сітки, зблизька потрібна повна.
+        let cell = [1.0, 2.0];
+        assert_eq!((fit_level(cell, 0.5, 0.7), fit_level(cell, 1.0, 0.7), fit_level(cell, 5.0, 0.7)), (2, 1, 0));
+        // Спрощеної сітки немає.
+        assert_eq!(fit_level([0.0; 2], 0.1, 5.0), 0);
+    }
+    fn run(p: &mut Pace, n: usize, ms: f32, fast: bool) { for _ in 0..n { p.step(ms, fast); } }
+    #[test]
+    fn pace_follows_the_phone() {
+        // Швидкий телефон, 120 і 60 Гц: якість не знижується в жодному режимі.
+        for (hz, fast) in [(8.3, true), (8.3, false), (16.7, true), (16.7, false)] { let mut p = Pace::default(); run(&mut p, 2000, hz, fast); assert_eq!(p.tier, 1, "{hz} {fast}"); }
+        // Поодинокі довгі кадри нічого не міняють.
+        let mut p = Pace::default();
+        for i in 0..2000 { p.step(if i % 9 == 0 { 34.0 } else { 8.3 }, true); }
+        assert_eq!(p.tier, 1);
+        // Справді важко: за пів секунди спускаємося, а коли полегшало - повертаємося.
+        let mut p = Pace::default();
+        run(&mut p, 4, 100.0, false);
+        assert!(p.tier >= 3);
+        run(&mut p, 2, 400.0, false);
+        run(&mut p, 1200, 9.0, false);
+        assert_eq!(p.tier, 1);
     }
 }

@@ -1009,12 +1009,13 @@ impl GlutinWindowContext {
 
         // Oko3D: try older desktop versions too, so that decade-old integrated GPUs still work.
         use glutin::context::{ContextApi, Version};
-        let attempts = [
+        // Shybka: `SHYBKA_ES` forces the mobile API, to check Android rendering on a PC.
+        let attempts = if std::env::var_os("SHYBKA_ES").is_some() { [Some(ContextApi::Gles(None)); 4] } else { [
             None,
             Some(ContextApi::OpenGl(Some(Version::new(3, 1)))),
             Some(ContextApi::OpenGl(Some(Version::new(3, 0)))),
             Some(ContextApi::Gles(None)),
-        ];
+        ] };
         let mut gl_context = None;
         let mut last_error = None;
         for api in attempts {

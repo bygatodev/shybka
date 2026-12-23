@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Shybka
+Name[uk]=Шибка
+GenericName=3D model viewer
+GenericName[uk]=Переглядач 3D-моделей
+Comment=Fast viewer for STL, 3MF, OBJ, STEP and other 3D models
+Comment[uk]=Швидкий переглядач STL, 3MF, OBJ, STEP та інших 3D-моделей
+Exec=shybka %f
+Icon=shybka
+Terminal=false
+Categories=Graphics;3DGraphics;Viewer;
+Keywords=3d;stl;3mf;obj;step;cad;viewer;
+StartupWMClass=shybka
+StartupNotify=true
+MimeType=@MIME@

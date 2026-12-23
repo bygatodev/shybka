@@ -162,6 +162,8 @@ pub fn load_bytes(data: &[u8], path: &Path, on_disk: bool) -> Res<Loaded> {
             "3mf" => { let (v, p) = threemf(data)?; print = p; v }
             "amf" => amf(data)?,
             // Стиснений glTF (Draco) розпаковує Assimp.
+            // Пошкоджений файл туди не даємо: Assimp вірить заявленим розмірам і забирає всю пам'ять.
+            _ if !glb_whole(data) => return err("Файл завантажено не повністю або він пошкоджений"),
             _ => gltf_file(data, path).or_else(|e| via_assimp().map_err(|_| e))?,
         },
         Some(Reader::Cad) => { let l = crate::cad::load(data, &e, &stem)?; skipped = l.skipped; l.parts }
@@ -1102,6 +1104,16 @@ fn amf(b: &[u8]) -> Res<Vec<Part>> {
 
 // ---------- glTF ----------
 
+/// Чи вміщуються в GLB усі шматки, які він обіцяє. Недокачаний файл інакше змушував би виділити до 4 ГБ пам'яті.
+fn glb_whole(b: &[u8]) -> bool {
+    if !b.starts_with(b"glTF") { return b.trim_ascii_start().starts_with(b"{") || b.starts_with(b"\xef\xbb\xbf"); }
+    let n = |i: usize| b.get(i..i + 4).map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize);
+    let Some(all) = n(8).filter(|a| *a <= b.len()) else { return false };
+    let mut i = 12;
+    // Обов'язковий перший шматок, далі - скільки є.
+    while i == 12 || i < all { match n(i) { Some(k) if i + 8 + k <= all => i += 8 + k, _ => return false } }
+    true
+}
 fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
     use base64::Engine;
     let g = gltf::Gltf::from_slice_without_validation(b).map_err(|e| format!("Помилка glTF: {e}"))?;
@@ -1263,6 +1275,15 @@ mod tests {
         let mut o = String::from(r#"<object id="1"/>"#);
         for i in 2..16 { o += &format!(r#"<object id="{i}"><components>{}</components></object>"#, format!(r#"<component objectid="{}"/>"#, i - 1).repeat(10)); }
         assert!(load_bytes(&zip(&[("3D/3dmodel.model", model(&o, r#"<item objectid="15"/>"#))]), "a.3mf".as_ref(), false).is_err());
+    }
+    #[test]
+    fn cut_glb_is_refused() {
+        let mut b = b"glTF\x02\0\0\0\x20\0\0\0\x0c\0\0\0JSON{\"asset\":{}}".to_vec();
+        b.truncate(32);
+        assert!(super::glb_whole(&b));
+        for n in 4..32 { assert!(!super::glb_whole(&b[..n]), "{n}"); }
+        b[15] = 0xf0;
+        assert!(!super::glb_whole(&b));
     }
     #[test]
     fn looped_gltf_ends() {

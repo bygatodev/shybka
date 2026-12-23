@@ -214,6 +214,23 @@ pub struct Feature {
     pub lines: Vec<V>,
 }
 impl Feature {
+    /// Точка, до якої може прилипнути центр обертання: кут або середина кола, отвору чи циліндра.
+    /// Дуга до півкола не годиться: у ледь вигнутої стінки вісь лежить далеко від моделі.
+    pub fn middle(&self) -> Option<V> {
+        let (c, n, pts) = match self.kind {
+            Kind::Point(q) => return Some(q),
+            Kind::Circle { c, n, .. } => (c, n, &self.lines),
+            Kind::Cylinder { a, b, .. } => ((a + b) * 0.5, (b - a).normalize_or_zero(), &self.tris),
+            _ => return None,
+        };
+        let u = n.any_orthonormal_vector();
+        let w = n.cross(u);
+        let mut t: Vec<f64> = pts.iter().map(|p| { let d = *p - c; d.dot(w).atan2(d.dot(u)) }).collect();
+        t.sort_by(f64::total_cmp);
+        let around = t.first()? + std::f64::consts::TAU - t.last()?;
+        let gap = t.windows(2).map(|p| p[1] - p[0]).fold(around, f64::max);
+        (gap < 3.0).then_some(c)
+    }
     pub fn point(p: V) -> Self { Feature { kind: Kind::Point(p), name: "Точка", info: vec![], at: p, tris: vec![], lines: vec![] } }
     fn named(mut self, n: &'static str) -> Self { self.name = n; self }
 }
@@ -348,6 +365,20 @@ mod tests {
     fn at(t: &Topo, q: V, tol: f64) -> Feature {
         let k = (0..t.idx.len() / 3).min_by(|a, b| { let d = |x: usize| { let v = t.tri(x).map(|i| t.v(i)); let n = t.n(x); dist_tri(q, v).min(if n.dot(q - v[0]).abs() < 0.05 && (0..3).all(|k| (v[(k + 1) % 3] - v[k]).cross(q - v[k]).dot(n) >= 0.0) { 0.0 } else { 9e9 }) }; d(*a).total_cmp(&d(*b)) }).unwrap();
         t.feature(k, q, tol, false)
+    }
+    /// Центр обертання липне до осі труби, але не до осі ледь вигнутої стінки.
+    #[test]
+    fn middle_stays_on_model() {
+        let t = Topo::new(&tube());
+        let f = at(&t, V::new(10.0, 0.0, 10.0), 0.1);
+        assert!(matches!(f.kind, Kind::Cylinder { .. }));
+        assert!(f.middle().unwrap().distance(V::new(0.0, 0.0, 10.0)) < 0.05);
+        let mut p = Part::default();
+        for z in [0.0f32, 17.0] { p.pos.extend((0..=20).map(|i| { let a = (i as f64 - 10.0) * 0.02; [(300.0 * a.cos()) as f32, (300.0 * a.sin()) as f32, z] })); }
+        for i in 0..20u32 { p.idx.extend([i, i + 1, i + 22, i, i + 22, i + 21]); }
+        let f = Topo::new(&p).feature(20, V::new(300.0, 0.0, 8.0), 0.1, false);
+        assert!(matches!(f.kind, Kind::Cylinder { r, .. } if r > 250.0), "{:?}", f.kind);
+        assert!(f.middle().is_none());
     }
     /// Пласка стінка біля заокруглення лишається площиною, а саме заокруглення - циліндром.
     #[test]

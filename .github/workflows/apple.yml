@@ -1,0 +1,76 @@
+# Збирає Шибку для Mac, iPhone та iPad. Запускають вручну або надсиланням гілки `apple`. Нічого не публікує: файли лишаються в результатах запуску.
+name: Apple
+on:
+  workflow_dispatch:
+  push:
+    branches: [apple]
+permissions:
+  contents: read
+env: { CARGO_TERM_COLOR: never }
+# Комп'ютери з Intel: на ARM у GitHub буває черга, після якої запуск скасовується. Версії для ARM звідси теж збираються.
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix: { arch: [aarch64, x86_64] }
+    runs-on: macos-15-intel
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.arch }}-apple-darwin && (which ninja || brew install ninja)
+      # CAD збирається довго, тож готову бібліотеку бережемо, доки не зміниться її код.
+      - uses: actions/cache/restore@v4
+        id: cad
+        with: { path: cad, key: "cad-${{ matrix.arch }}-${{ hashFiles('crates/cad/**', 'crates/core/src/cad.rs', 'crates/core/src/load.rs') }}" }
+      - if: steps.cad.outputs.cache-hit != 'true'
+        run: |
+          MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --locked --profile dist --target ${{ matrix.arch }}-apple-darwin -p shybka-cad -j2
+          mkdir cad && cp target/${{ matrix.arch }}-apple-darwin/dist/libshybka_cad.dylib cad/
+      - if: steps.cad.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: { path: cad, key: "${{ steps.cad.outputs.cache-primary-key }}" }
+      - run: CAD="$PWD/cad/libshybka_cad.dylib" mac/build.sh ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "mac-${{ matrix.arch }}", path: target/mac-*/*.dmg, if-no-files-found: error }
+      - name: Вигляд
+        if: matrix.arch == 'x86_64'
+        continue-on-error: true
+        run: |
+          python3 apple/sample.py /tmp/model.stl
+          mkdir shots
+          open -n -a "$PWD/target/mac-x86_64/dmg/Shybka.app"; sleep 12; screencapture -x shots/start.png
+          pkill shybka; sleep 1
+          open -n -a "$PWD/target/mac-x86_64/dmg/Shybka.app" /tmp/model.stl; sleep 12; screencapture -x shots/model.png
+          pgrep -l shybka
+      - if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v4
+        with: { name: mac-shots, path: shots, if-no-files-found: ignore }
+  ios:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios && (which ninja || brew install ninja)
+      - run: ios/build.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: ios, path: ios/target/app-iphoneos/*.ipa, if-no-files-found: error }
+      - run: ios/build.sh sim
+      - name: Вигляд
+        run: |
+          A=ios/target/app-iphonesimulator/Payload/Shybka.app
+          python3 apple/sample.py $A/model.stl
+          codesign --force --sign - $A
+          mkdir shots
+          for d in iPhone iPad; do
+            id=$(xcrun simctl list devices available -j | python3 -c "import json,sys;print([x['udid'] for k,v in json.load(sys.stdin)['devices'].items() if 'iOS' in k for x in v if x['name'].startswith('$d')][-1])")
+            xcrun simctl boot $id; xcrun simctl bootstatus $id
+            xcrun simctl install $id $A
+            xcrun simctl launch $id dev.bygato.shybka; sleep 15; xcrun simctl io $id screenshot shots/$d-start.png
+            SIMCTL_CHILD_SHYBKA_STATS=1 SIMCTL_CHILD_SHYBKA_OPEN=model.stl xcrun simctl launch --terminate-running-process --stderr=/tmp/$d.err $id dev.bygato.shybka > /tmp/pid; cat /tmp/pid
+            for n in 1 2 3; do sleep 15; xcrun simctl io $id screenshot shots/$d-model-$n.png; sample $(sed 's/.*: //' /tmp/pid) 2 -file shots/$d-$n.txt >/dev/null || true; done
+            cp /tmp/$d.err shots/ || true
+            xcrun simctl shutdown $id
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: ios-shots, path: shots, if-no-files-found: ignore }

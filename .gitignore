@@ -1,3 +1,7 @@
 target/
 *.exe
 *.dll
+*.o
+*.key
+*.jks
+shybka-update-key*

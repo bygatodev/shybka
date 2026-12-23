@@ -3,7 +3,8 @@ use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon { Open, Fit, Full, Edges, Faces, Wire, Xray, Section, Measure, Prev, Next, Shown, Hidden, Persp, Ortho, Grid, Up, Dark, Night, Light, Color, Gray, Slice, Plus, Rescan, Eye, EyeOff, Save, Shot, Gear, Copy, Star, StarOff, Clear, Paint, Spool, Bed, Parts, Tiles, List }
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub enum Icon { Open, Fit, Full, Edges, Faces, Wire, Xray, Section, Measure, Prev, Next, Shown, Hidden, Persp, Ortho, Grid, Up, Dark, Night, Light, Color, Gray, Slice, Plus, Rescan, Eye, EyeOff, Save, Shot, Gear, Copy, Star, StarOff, Clear, Paint, Spool, Bed, Parts, Tiles, List, Info, Dots, Share, Pivot, Turn, Finger, Aim, Flip, Cross, Tools }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, ink: Color32, acc: Color32) {
     let k = r.width() / 24.0;
@@ -51,6 +52,41 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, ink: Color32, acc: Color32) {
                 let mut o = v; o.push(o[0]);
                 line(&o, Stroke::new(1.0_f32, acc));
             } else { let mut o = v; o.push(o[0]); line(&o, st); }
+        }
+        Icon::Info => {
+            p.circle_stroke(at(12.0, 12.0), 9.0 * k, st);
+            line(&[(12.0, 11.0), (12.0, 16.6)], Stroke::new(w * 1.3, acc));
+            p.circle_filled(at(12.0, 7.6), 1.35 * k, acc);
+        }
+        Icon::Dots => for y in [5.0, 12.0, 19.0] { p.circle_filled(at(12.0, y), 2.0 * k, ink); },
+        Icon::Pivot => {
+            let arc = |a: f32, b: f32| line(&(0..=14).map(|i| { let t = (a + (b - a) * i as f32 / 14.0).to_radians(); (12.0 + 9.0 * t.cos(), 12.0 + 9.0 * t.sin()) }).collect::<Vec<_>>(), st);
+            arc(-60.0, 95.0);
+            arc(120.0, 275.0);
+            line(&[(20.6, 3.0), (16.4, 4.2), (17.6, 8.4)], st);
+            line(&[(3.4, 21.0), (7.6, 19.8), (6.4, 15.6)], st);
+            p.circle_filled(at(12.0, 12.0), 3.1 * k, acc);
+        }
+        Icon::Turn => {
+            line(&[(3.0, 3.0), (10.5, 3.0), (10.5, 15.0), (3.0, 15.0), (3.0, 3.0)], st);
+            line(&[(10.5, 13.5), (21.0, 13.5), (21.0, 21.0), (9.0, 21.0), (9.0, 15.0)], st);
+            line(&[(14.0, 4.5), (18.5, 4.5), (18.5, 10.0)], Stroke::new(w * 1.1, acc));
+            line(&[(16.0, 7.8), (18.5, 10.3), (21.0, 7.8)], Stroke::new(w * 1.1, acc));
+        }
+        Icon::Aim => {
+            line(&[(12.0, 2.5), (12.0, 21.5)], st);
+            line(&[(2.5, 12.0), (21.5, 12.0)], st);
+            line(&[(5.5, 5.5), (18.5, 5.5), (18.5, 18.5), (5.5, 18.5), (5.5, 5.5)], Stroke::new(w * 0.7, ink));
+            p.circle_filled(at(12.0, 12.0), 3.2 * k, acc);
+        }
+        Icon::Finger => {
+            p.circle_stroke(at(12.0, 12.0), 9.0 * k, st);
+            p.circle_stroke(at(12.0, 12.0), 5.6 * k, Stroke::new(w * 0.9, ink));
+            p.circle_filled(at(12.0, 12.0), 2.8 * k, acc);
+        }
+        Icon::Share => {
+            line(&[(17.5, 5.5), (6.5, 12.0), (17.5, 18.5)], st);
+            for q in [(17.5, 5.5), (6.5, 12.0), (17.5, 18.5)] { p.circle_filled(at(q.0, q.1), 3.0 * k, acc); }
         }
         Icon::Clear => {
             // Шахівниця в рамці: прозорий фон.
@@ -163,6 +199,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, ink: Color32, acc: Color32) {
         Icon::Grid => for i in 0..9 {
             let (x, y) = (5.0 + (i % 3) as f32 * 7.0, 5.0 + (i / 3) as f32 * 7.0);
             p.circle_filled(at(x, y), if i == 4 { 2.7 } else { 1.8 } * k, if i == 4 { acc } else { ink });
+        },
+        Icon::Flip => for (y, s) in [(8.0, 1.0), (16.0, -1.0)] {
+            let x = |v: f32| 12.0 + s * v;
+            line(&[(x(-9.0), y), (x(9.0), y)], if s > 0.0 { st } else { sa });
+            line(&[(x(5.0), y - 4.0), (x(9.0), y), (x(5.0), y + 4.0)], if s > 0.0 { st } else { sa });
+        },
+        Icon::Cross => for s in [1.0, -1.0] { line(&[(6.0, 12.0 - 6.0 * s), (18.0, 12.0 + 6.0 * s)], Stroke::new(w * 1.2, ink)); },
+        Icon::Tools => for (y, x) in [(6.0, 15.5), (12.0, 8.5), (18.0, 13.5)] {
+            line(&[(3.5, y), (20.5, y)], st);
+            p.circle_filled(at(x, y), 2.9 * k, acc);
         },
         Icon::Up => {
             line(&[(4.0, 20.0), (20.0, 20.0)], st);

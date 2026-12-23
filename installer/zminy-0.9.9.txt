@@ -1,0 +1,8 @@
+uk Компактніше меню налаштувань, проєкція й сітка запам'ятовуються
+uk Режим «Лише модель»: панелі з'являються, коли курсор біля краю вікна
+uk Кнопки миші можна поміняти місцями, а центр обертання вибрати або поставити вручну
+uk Шибка тепер є і для Linux, Mac, Android, iPhone та iPad
+en More compact settings menu, projection and grid are remembered
+en Model only mode: panels appear when the cursor is near the window edge
+en Mouse buttons can be swapped, and the rotation centre can be chosen or placed by hand
+en Shybka is now also available for Linux, Mac, Android, iPhone and iPad

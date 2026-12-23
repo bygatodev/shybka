@@ -36,7 +36,8 @@ pub struct Analysis {
 
 /// Спрощена сітка. Без власних вершин вона користується вершинами повної.
 #[derive(Default)]
-pub struct Lod { pub idx: Vec<u32>, pub pos: Vec<[f32; 3]>, pub vcol: Vec<[u8; 4]> }
+pub struct Lod { pub idx: Vec<u32>, pub pos: Vec<[f32; 3]>, pub vcol: Vec<[u8; 4]>, /// Розмір клітинки: на стільки вершина могла зрушити.
+    pub cell: f32 }
 
 /// Сусідні трикутники, що лежать у списку підряд.
 #[derive(Clone, Copy)]
@@ -90,6 +91,7 @@ impl Scene {
         let (lo, hi) = extent(pos);
         (all * (hi - lo).max_element() / self.span.max(1e-9)).clamp(6.0, all)
     }
+    fn cell(&self, pos: &[[f32; 3]], all: f32) -> f32 { let (lo, hi) = extent(pos); (hi - lo).max_element() / self.cells(pos, all) }
     fn worth(&self, tris: usize) -> bool { tris >= HEAVY || self.heavy && tris >= LIGHT }
 }
 pub fn analyze(p: &Part) -> Analysis { analyze_in(p, Scene::of(&[p])) }
@@ -104,7 +106,7 @@ pub fn analyze_in(p: &Part, scene: Scene) -> Analysis {
         // Окремі вершини кожного трикутника означають, що колір у нього один.
         let flat = p.idx.is_empty();
         let (x, y) = rayon::join(|| simplify_colored(&pos, &idx, &vcol, flat, scene.cells(&pos, 420.0)), || simplify_colored(&pos, &idx, &vcol, flat, scene.cells(&pos, 240.0)));
-        a.lod = [x, y];
+        a.lod = [Lod { cell: scene.cell(&pos, 420.0), ..x }, Lod { cell: scene.cell(&pos, 240.0), ..y }];
     }
     a.welded = Some((pos, idx, vcol));
     a
@@ -199,7 +201,7 @@ fn measure(p: &Part, welded_ok: bool, scene: Scene) -> Analysis {
     if welded_ok && tris >= HEAVY { (idx, chunks) = chunk(&pos, &idx); }
     if welded_ok && scene.worth(tris) {
         let (a, b) = rayon::join(|| simplify(&pos, &idx, scene.cells(&pos, 420.0)), || simplify(&pos, &idx, scene.cells(&pos, 240.0)));
-        lod = [a, b].map(|idx| Lod { idx, ..Default::default() });
+        lod = [(a, 420.0), (b, 240.0)].map(|(idx, n)| Lod { idx, cell: scene.cell(&pos, n), ..Default::default() });
     }
     let outward = edges_known && stats.open_edges == 0 && volume > 0.0;
     Analysis { lod, chunks, outward, welded: welded_ok.then_some((pos, idx, vec![])), lines, stats, edges_known }
@@ -290,8 +292,26 @@ fn extent(pos: &[[f32; 3]]) -> Bounds {
         .reduce(|| (Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
-/// Вершини однієї клітинки простору зливаються в ту, що найближча до їх середини.
-fn cluster(pos: &[[f32; 3]], cells: f32) -> Vec<u32> {
+/// Сума квадратів відстаней до площин трикутників навколо клітинки, зважена площею.
+#[derive(Clone, Copy, Default)]
+struct Quad { m: [f64; 6], b: [f64; 3], c: f64, w: f64 }
+impl Quad {
+    fn add(&mut self, n: glam::DVec3, d: f64, w: f64) {
+        for (s, v) in self.m.iter_mut().zip([n.x * n.x, n.y * n.y, n.z * n.z, n.x * n.y, n.x * n.z, n.y * n.z]) { *s += v * w; }
+        for (s, v) in self.b.iter_mut().zip([n.x, n.y, n.z]) { *s += v * d * w; }
+        self.c += d * d * w;
+        self.w += w;
+    }
+    /// Середній квадрат відстані точки до цих площин.
+    fn at(&self, p: glam::DVec3) -> f64 {
+        let [xx, yy, zz, xy, xz, yz] = self.m;
+        let q = p.x * p.x * xx + p.y * p.y * yy + p.z * p.z * zz + 2.0 * (p.x * p.y * xy + p.x * p.z * xz + p.y * p.z * yz) - 2.0 * (p.x * self.b[0] + p.y * self.b[1] + p.z * self.b[2]) + self.c;
+        q.max(0.0) / self.w.max(1e-300)
+    }
+}
+/// Вершини однієї клітинки простору зливаються в ту, що найменше псує форму: на зламі лишається вершина зламу,
+/// тож рівні грані лишаються рівними. Якщо різниці немає, беремо найближчу до середини.
+fn cluster(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
     let (lo, hi) = extent(pos);
     let k = cells / (hi - lo).max_element().max(1e-9);
     let mut ids: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(pos.len().min(200_000));
@@ -309,10 +329,21 @@ fn cluster(pos: &[[f32; 3]], cells: f32) -> Vec<u32> {
         last.1
     }).collect();
     drop(ids);
-    let mut best = vec![(f32::INFINITY, 0u32); sum.len()];
+    let mut quads = vec![Quad::default(); sum.len()];
+    for t in idx.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| (Vec3::from(pos[i as usize]) - lo).as_dvec3());
+        let n = (b - a).cross(c - a);
+        let w = n.length();
+        if w < 1e-18 { continue; }
+        let n = n / w;
+        let d = n.dot(a);
+        for i in t { quads[map[*i as usize] as usize].add(n, d, w); }
+    }
+    let mut best = vec![(f64::INFINITY, 0u32); sum.len()];
     for (i, (v, c)) in pos.iter().zip(&map).enumerate() {
         let (s, n) = sum[*c as usize];
-        let d = (Vec3::from(*v) - lo).distance_squared(s / n);
+        let v = Vec3::from(*v) - lo;
+        let d = quads[*c as usize].at(v.as_dvec3()) + v.distance_squared(s / n) as f64 * 0.003;
         let b = &mut best[*c as usize];
         if d < b.0 { *b = (d, i as u32); }
     }
@@ -326,7 +357,7 @@ fn merged(map: &[u32], t: &[u32]) -> Option<[u32; 3]> {
 }
 /// Швидке спрощення. Порожній результат означає, що спрощувати майже нічого.
 fn simplify(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
-    let map = cluster(pos, cells);
+    let map = cluster(pos, idx, cells);
     let mut t: Vec<[u32; 3]> = idx.par_chunks_exact(3).filter_map(|t| merged(&map, t)).collect();
     t.par_sort_unstable();
     t.dedup();
@@ -335,7 +366,7 @@ fn simplify(pos: &[[f32; 3]], idx: &[u32], cells: f32) -> Vec<u32> {
 }
 /// Те саме для розфарбованих: місце вершини спільне, тож між кольорами немає щілин, а колір у кожного трикутника свій.
 fn simplify_colored(pos: &[[f32; 3]], idx: &[u32], vcol: &[[u8; 4]], flat: bool, cells: f32) -> Lod {
-    let map = cluster(pos, cells);
+    let map = cluster(pos, idx, cells);
     let mut t: Vec<([u32; 3], [u8; 4])> = idx.par_chunks_exact(3).filter_map(|t| Some((merged(&map, t)?, if flat { vcol[t[0] as usize] } else { [0; 4] }))).collect();
     t.par_sort_unstable();
     t.dedup_by_key(|t| t.0);
@@ -371,6 +402,18 @@ fn lower_priority() {
 #[cfg(not(windows))]
 fn lower_priority() {}
 
+/// Чи зачіпає промінь коробку. Відсіює тіла, у які точно не влучити.
+pub fn hits_box(lo: Vec3, hi: Vec3, o: Vec3, d: Vec3) -> bool {
+    let pad = Vec3::splat((hi - lo).max_element() * 1e-4 + 1e-6);
+    let (mut a, mut b) = (0.0f32, f32::INFINITY);
+    let (lo, hi) = (lo - pad, hi + pad);
+    for i in 0..3 {
+        if d[i].abs() < 1e-12 { if o[i] < lo[i] || o[i] > hi[i] { return false; } continue; }
+        let (s, t) = ((lo[i] - o[i]) / d[i], (hi[i] - o[i]) / d[i]);
+        (a, b) = (a.max(s.min(t)), b.min(s.max(t)));
+    }
+    a <= b
+}
 /// Найближче влучання променя: відстань і трикутник.
 pub fn pick(p: &Part, o: Vec3, d: Vec3, keep: impl Fn(Vec3) -> bool + Sync) -> Option<(f32, usize)> {
     (0..p.tris()).into_par_iter().with_min_len(16384).filter_map(|t| {
@@ -382,10 +425,12 @@ pub fn pick(p: &Part, o: Vec3, d: Vec3, keep: impl Fn(Vec3) -> bool + Sync) -> O
         let f = 1.0 / det;
         let s = o - a;
         let u = f * s.dot(h);
-        if !(0.0..=1.0).contains(&u) { return None; }
+        // Крихітний запас, щоб промінь не прослизнув рівно між двома трикутниками.
+        const E: f32 = 1e-5;
+        if !(-E..=1.0 + E).contains(&u) { return None; }
         let q = s.cross(e1);
         let v = f * d.dot(q);
-        if v < 0.0 || u + v > 1.0 { return None; }
+        if v < -E || u + v > 1.0 + E { return None; }
         let k = f * e2.dot(q);
         (k > 0.0 && keep(o + d * k)).then_some((k, t))
     }).min_by(|a, b| a.0.total_cmp(&b.0))
@@ -418,6 +463,31 @@ mod tests {
         assert_eq!(next as usize, idx.len());
         // Спрощені сітки: легші за повну, груба легша за детальну.
         assert!(!a.lod[0].idx.is_empty() && a.lod[0].idx.len() < idx.len() && a.lod[1].idx.len() < a.lod[0].idx.len());
+    }
+    /// Дно з довгих трикутників і густа кругла стінка: у спрощеній сітці дно має лишитися рівним.
+    #[test]
+    fn flat_faces_stay_flat() {
+        let (n, h) = (3000u32, 240u32);
+        let mut pos: Vec<[f32; 3]> = (0..h).flat_map(|j| (0..n).map(move |i| {
+            let (a, b) = (std::f32::consts::TAU * i as f32 / n as f32, 0.3 + (std::f32::consts::PI - 0.6) * j as f32 / (h - 1) as f32);
+            let r = 50.0 + 8.0 * b.sin();
+            [r * a.cos(), r * a.sin(), 8.0 - 8.0 * b.cos() / 0.3f32.cos()]
+        })).collect();
+        pos.extend([[0.0; 3], [0.0, 0.0, 16.0]]);
+        let mut idx: Vec<u32> = (0..h - 1).flat_map(|j| (0..n).flat_map(move |i| { let (a, b) = (j * n + i, j * n + (i + 1) % n); [a, b, b + n, a, b + n, a + n] })).collect();
+        idx.extend((0..n).flat_map(|i| [(i + 1) % n, i, n * h, (h - 1) * n + i, (h - 1) * n + (i + 1) % n, n * h + 1]));
+        let a = analyze(&Part { pos, idx, ..Default::default() });
+        let p = &a.welded.as_ref().unwrap().0;
+        for l in &a.lod {
+            let mut flat = 0.0;
+            for t in l.idx.chunks_exact(3) {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| Vec3::from(p[i as usize]));
+                let n = (b - a).cross(c - a);
+                if a.z.max(b.z).max(c.z) < 0.5 && n.z.abs() > n.length() * 0.9999 { flat += n.length() * 0.5; }
+            }
+            let full = std::f32::consts::PI * (50.0 + 8.0 * 0.3f32.sin()).powi(2);
+            assert!(!l.idx.is_empty() && flat > full * 0.985, "{flat} {full}");
+        }
     }
     #[test]
     fn light_models_stay_whole() {
