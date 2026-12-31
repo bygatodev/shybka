@@ -1,10 +1,10 @@
 [workspace]
 members = ["crates/core", "crates/cad", "crates/thumb", "crates/fix"]
-exclude = ["vendor/eframe", "crates/setup", "crates/key", "android", "ios"]
+exclude = ["vendor/eframe", "crates/setup", "android", "ios"]
 
 [package]
 name = "shybka"
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 description = "Швидкий переглядач 3D-моделей"
 authors = ["gato"]
@@ -13,6 +13,8 @@ license = "Apache-2.0"
 [features]
 # Мобільний інтерфейс. На комп'ютері потрібен лише для перевірки: `cargo run --features mobile`.
 mobile = []
+# Назва й підказки «Шибки КАД» (`android/build.sh` із KAD=1).
+kad = []
 # Вмикає лише `ios/Cargo.toml`.
 ios = []
 
@@ -37,7 +39,7 @@ winit = { version = "0.30", default-features = false }
 [build-dependencies]
 winresource = "0.1"
 
-# Власна копія eframe з однією зміною: пробує й старіші версії OpenGL.
+# Власна копія eframe: старіші версії OpenGL, менше навантаження, місце вікна. Див. vendor/eframe/CHANGES.md.
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }
 
@@ -58,8 +60,8 @@ opt-level = "s"
 codegen-units = 4
 
 # Багато дрібних частин: інакше збірці не вистачає 8 ГБ пам'яті.
+# Обчислює поверхні для кожної точки сітки, тому на повній швидкості.
 [profile.dist.package.cadmpeg-ir]
-opt-level = "s"
 codegen-units = 96
 
 [profile.dist.package.cadmpeg-container]
@@ -142,3 +144,10 @@ codegen-units = 4
 opt-level = "s"
 codegen-units = 4
 
+[profile.dist.package.cadmpeg-codec-xt]
+opt-level = "s"
+codegen-units = 4
+
+[profile.dist.package.cadmpeg-codec-ironcad]
+opt-level = "s"
+codegen-units = 4

@@ -261,8 +261,9 @@ void BlenderImporter::ParseSubCollection(const Blender::Scene &in, aiNode *root,
             root->mChildren[iterator] = new aiNode(cur->collection->id.name + 2); // skip over the name prefix 'OB'
             root->mChildren[iterator]->mParent = root;
             ParseSubCollection(in, root->mChildren[iterator], cur->collection, conv_data);
+            // Shybka: only counted children have a slot in the array
+            iterator += 1;
         }
-        iterator += 1;
     }
 }
 
@@ -736,6 +737,22 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         ThrowException("Number of vertices is larger than the corresponding array");
     }
 
+    // Shybka: every polygon must stay inside the loop array
+    if (mesh->totpoly < 0 || static_cast<size_t>(mesh->totpoly) > mesh->mpoly.size()) {
+        ThrowException("Number of polygons is larger than the corresponding array");
+    }
+    size_t loops = 0;
+    for (int i = 0; i < mesh->totpoly; ++i) {
+        const MPoly &mp = mesh->mpoly[i];
+        if (mp.loopstart < 0 || mp.totloop < 0 || static_cast<size_t>(mp.loopstart) + static_cast<size_t>(mp.totloop) > mesh->mloop.size()) {
+            ThrowException("Polygon is out of range");
+        }
+        loops = std::max(loops, static_cast<size_t>(mp.loopstart) + static_cast<size_t>(mp.totloop));
+    }
+    if ((mesh->mloopuv.size() && mesh->mloopuv.size() < loops) || (mesh->mloopcol.size() && mesh->mloopcol.size() < loops)) {
+        ThrowException("UVs or colors are out of range");
+    }
+
     // collect per-submesh numbers
     std::map<int, size_t> per_mat;
     std::map<int, size_t> per_mat_verts;
@@ -816,7 +833,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         // cannot be changed without breaking the entire
         // import process.
 
-        if (mf.v1 >= mesh->totvert) {
+        if (mf.v1 < 0 || mf.v1 >= mesh->totvert) {
             ThrowException("Vertex index v1 out of range");
         }
         const MVert *v = &mesh->mvert[mf.v1];
@@ -831,7 +848,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         ++vn;
 
         //  if (f.mNumIndices >= 2) {
-        if (mf.v2 >= mesh->totvert) {
+        if (mf.v2 < 0 || mf.v2 >= mesh->totvert) {
             ThrowException("Vertex index v2 out of range");
         }
         v = &mesh->mvert[mf.v2];
@@ -845,7 +862,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         ++vo;
         ++vn;
 
-        if (mf.v3 >= mesh->totvert) {
+        if (mf.v3 < 0 || mf.v3 >= mesh->totvert) {
             ThrowException("Vertex index v3 out of range");
         }
         //  if (f.mNumIndices >= 3) {
@@ -860,7 +877,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         ++vo;
         ++vn;
 
-        if (mf.v4 >= mesh->totvert) {
+        if (mf.v4 < 0 || mf.v4 >= mesh->totvert) {
             ThrowException("Vertex index v4 out of range");
         }
         //  if (f.mNumIndices >= 4) {
@@ -904,7 +921,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
         for (int j = 0; j < mf.totloop; ++j) {
             const MLoop &loop = mesh->mloop[mf.loopstart + j];
 
-            if (loop.v >= mesh->totvert) {
+            if (loop.v < 0 || loop.v >= mesh->totvert) {
                 ThrowException("Vertex index out of range");
             }
 
@@ -970,7 +987,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
                 (*it)->mTextureCoords[0] = new aiVector3D[(*it)->mNumVertices];
             } else {
                 // create texture coords for every mapped tex
-                for (uint32_t i = 0; i < itMatTexUvMapping->second.size(); ++i) {
+                for (uint32_t i = 0; i < itMatTexUvMapping->second.size() && i < AI_MAX_NUMBER_OF_TEXTURECOORDS; ++i) {
                     (*it)->mTextureCoords[i] = new aiVector3D[(*it)->mNumVertices];
                 }
             }
@@ -998,6 +1015,7 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
             const auto itMatTexUvMapping = matTexUvMappings.find(v.mat_nr);
             if (itMatTexUvMapping == matTexUvMappings.end()) {
                 // old behavior
+                if (!out->mTextureCoords[0] || !mesh->mloopuv.size()) { out->mNumVertices += f.mNumIndices; continue; }
                 aiVector3D *vo = &out->mTextureCoords[0][out->mNumVertices];
                 for (unsigned int j = 0; j < f.mNumIndices; ++j, ++vo, ++out->mNumVertices) {
                     const MLoopUV &uv = mesh->mloopuv[v.loopstart + j];
@@ -1008,8 +1026,9 @@ void BlenderImporter::ConvertMesh(const Scene & /*in*/, const Object * /*obj*/, 
                 // create textureCoords for every mapped tex
                 for (uint32_t m = 0; m < itMatTexUvMapping->second.size(); ++m) {
                     const MLoopUV *tm = itMatTexUvMapping->second[m];
-                    aiVector3D *vo = &out->mTextureCoords[m][out->mNumVertices];
-                    uint32_t j = 0;
+                    const bool have = tm && m < AI_MAX_NUMBER_OF_TEXTURECOORDS && out->mTextureCoords[m];
+                    aiVector3D *vo = have ? &out->mTextureCoords[m][out->mNumVertices] : nullptr;
+                    uint32_t j = have ? 0 : f.mNumIndices;
                     for (; j < f.mNumIndices; ++j, ++vo) {
                         const MLoopUV &uv = tm[v.loopstart + j];
                         vo->x = uv.uv[0];

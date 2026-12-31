@@ -60,6 +60,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace Assimp {
 
+// Shybka: colours and normals may come without any coordinates
+static aiMesh *existing(aiMesh **mesh) {
+    if (!mesh || !*mesh) throw DeadlyImportError("X3D: the mesh has no coordinates");
+    return *mesh;
+}
+
+
 aiMatrix4x4 X3DImporter::PostprocessHelper_Matrix_GlobalToCurrent() const {
     X3DNodeElementBase *cur_node;
     std::list<aiMatrix4x4> matr;
@@ -266,13 +273,13 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         // copy additional information from children
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, ((X3DNodeElementNormal *)*ch_it)->Value, tnemesh.NormalPerVertex);
+                X3DGeoHelper::add_normal(*existing(pMesh), ((X3DNodeElementNormal *)*ch_it)->Value, tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of ElevationGrid: " + ai_to_string((*ch_it)->Type) + ".");
         } // for(std::list<X3DNodeElementBase*>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it)
@@ -295,17 +302,17 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         // copy additional information from children
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
                         tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
+                X3DGeoHelper::add_normal(*existing(pMesh), tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
                         tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of IndexedFaceSet: " + ai_to_string((*ch_it)->Type) + ".");
         } // for(std::list<X3DNodeElementBase*>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it)
@@ -327,9 +334,9 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
                         tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
@@ -356,17 +363,17 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
+                X3DGeoHelper::add_color(*existing(pMesh), tnemesh.CoordIndex, tnemesh.ColorIndex, ((X3DNodeElementColorRGBA *)*ch_it)->Value,
                         tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
+                X3DGeoHelper::add_normal(*existing(pMesh), tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
                         tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of IndexedTriangleSet or IndexedTriangleFanSet, or \
                                                                     IndexedTriangleStripSet: " +
@@ -409,9 +416,9 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, true);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, true);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, true);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, true);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else
@@ -435,9 +442,9 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, true);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, true);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, true);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, true);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else
@@ -463,16 +470,16 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
                 break;
             }
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
+                X3DGeoHelper::add_normal(*existing(pMesh), tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
                         tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of TrianlgeFanSet: " + ai_to_string((*ch_it)->Type) + ".");
         } // for(std::list<X3DNodeElementBase*>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it)
@@ -502,16 +509,16 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
+                X3DGeoHelper::add_normal(*existing(pMesh), tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
                         tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of TrianlgeSet: " + ai_to_string((*ch_it)->Type) + ".");
         } // for(std::list<X3DNodeElementBase*>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it)
@@ -533,16 +540,16 @@ void X3DImporter::Postprocess_BuildMesh(const X3DNodeElementBase &pNodeElement, 
         for (std::list<X3DNodeElementBase *>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it) {
             ai_assert(*pMesh);
             if ((*ch_it)->Type == X3DElemType::ENET_Color)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColor *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_ColorRGBA)
-                X3DGeoHelper::add_color(**pMesh, ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
+                X3DGeoHelper::add_color(*existing(pMesh), ((X3DNodeElementColorRGBA *)*ch_it)->Value, tnemesh.ColorPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_Coordinate) {
             } // skip because already read when mesh created.
             else if ((*ch_it)->Type == X3DElemType::ENET_Normal)
-                X3DGeoHelper::add_normal(**pMesh, tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
+                X3DGeoHelper::add_normal(*existing(pMesh), tnemesh.CoordIndex, tnemesh.NormalIndex, ((X3DNodeElementNormal *)*ch_it)->Value,
                         tnemesh.NormalPerVertex);
             else if ((*ch_it)->Type == X3DElemType::ENET_TextureCoordinate)
-                X3DGeoHelper::add_tex_coord(**pMesh, tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
+                X3DGeoHelper::add_tex_coord(*existing(pMesh), tnemesh.CoordIndex, tnemesh.TexCoordIndex, ((X3DNodeElementTextureCoordinate *)*ch_it)->Value);
             else
                 throw DeadlyImportError("Postprocess_BuildMesh. Unknown child of TriangleStripSet: " + ai_to_string((*ch_it)->Type) + ".");
         } // for(std::list<X3DNodeElementBase*>::iterator ch_it = tnemesh.Children.begin(); ch_it != tnemesh.Children.end(); ++ch_it)

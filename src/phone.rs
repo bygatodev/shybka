@@ -8,6 +8,9 @@ use crate::slicebar::{self, Tool};
 use crate::*;
 use shybka_core::export;
 
+/// Збірка «Шибка КАД»: та сама програма, але з CAD-форматами й під власною назвою.
+const KAD: bool = cfg!(feature = "kad");
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sheet { None, View, Slicer, Pivot, Section, Info, Shot, Set, Gest, Default }
 impl Sheet {
@@ -578,7 +581,7 @@ impl App {
         let ext = load::ext(Path::new(&name));
         let alien = formats::reader(&ext).is_none();
         let cad = e.contains("CAD") && !alien;
-        let (title, text) = if alien { (tr("Це не 3D-модель"), tr("Шибка не знає файлів такого типу.").into()) } else if cad { (tr("Це файл САПР"), msg(&e)) } else { (tr("Не вдалося відкрити"), msg(&e)) };
+        let (title, text) = if alien { (tr("Це не 3D-модель"), tr(if KAD { "Шибка КАД не знає файлів такого типу." } else { "Шибка не знає файлів такого типу." }).into()) } else if cad { (tr("Це файл САПР"), msg(&e)) } else { (tr("Не вдалося відкрити"), msg(&e)) };
         let (mut a, mut b) = (false, false);
         self.mid_card(ctx, l, |ui, w| {
             ui.label(RichText::new(title).font(bold(17.0)).color(p.text));
@@ -919,7 +922,7 @@ impl App {
         ui.painter().rect(q, 12.0, p.panel, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
         if self.key(ui, q, icon, false, "close") { self.phone.sheet = if s == Sheet::Set { Sheet::None } else { Sheet::Set }; }
         ui.painter().text(pos2(q.right() + 12.0, q.center().y), Align2::LEFT_CENTER, title, bold(19.0), p.text);
-        let ver = concat!("Shybka ", env!("CARGO_PKG_VERSION"), "  ·  by gato");
+        let ver = if KAD { concat!("Shybka CAD ", env!("CARGO_PKG_VERSION"), "  ·  by gato") } else { concat!("Shybka ", env!("CARGO_PKG_VERSION"), "  ·  by gato") };
         if l.wide { ui.painter().text(pos2(l.safe.right() - 12.0, q.center().y), Align2::RIGHT_CENTER, ver, FontId::proportional(12.0), p.dim); }
         // Один стовпчик вертикально, два горизонтально.
         let w = (l.safe.width() - 24.0).min(if l.wide { 880.0 } else { 480.0 });
@@ -1037,9 +1040,9 @@ impl App {
     fn default_page(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
         let text = |ui: &mut egui::Ui, t: &str, z: f32, col| { ui.add(egui::Label::new(RichText::new(t).size(z).color(col)).wrap()); };
-        text(ui, tr("3D-файли відкриватимуться в Шибці одним дотиком: з провідника, завантажень і месенджерів."), 15.0, p.text);
+        text(ui, tr(if KAD { "CAD-файли відкриватимуться в Шибці КАД одним дотиком: з провідника, завантажень і месенджерів." } else { "3D-файли відкриватимуться в Шибці одним дотиком: з провідника, завантажень і месенджерів." }), 15.0, p.text);
         ui.add_space(8.0);
-        for (i, t) in ["Торкніться STL або 3MF у провіднику", "Виберіть «Шибка»", "Натисніть «Завжди»"].into_iter().enumerate() {
+        for (i, t) in [if KAD { "Торкніться STEP або IGES у провіднику" } else { "Торкніться STL або 3MF у провіднику" }, if KAD { "Виберіть «Шибка КАД»" } else { "Виберіть «Шибка»" }, "Натисніть «Завжди»"].into_iter().enumerate() {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
             let at = pos2(r.left() + 14.0, r.center().y);
             ui.painter().circle_filled(at, 14.0, p.hover);

@@ -45,6 +45,39 @@ pub fn others() -> usize {
 #[cfg(not(windows))]
 pub fn others() -> usize { std::env::var_os("SHYBKA_OTHERS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0) }
 
+/// Робоча частина монітора, на якому лежить точка: ліво, верх, право, низ і 1 для головного. `None` - там уже немає екрана.
+#[cfg(windows)]
+pub fn area_at(x: i32, y: i32) -> Option<[i32; 5]> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL};
+    // Смуга заголовка: саме за неї вікно тягнуть.
+    let r = RECT { left: x + 20, top: y + 4, right: x + 240, bottom: y + 30 };
+    // SAFETY: звичайні структури для відповіді, розмір указано.
+    unsafe {
+        let m = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        let mut i: MONITORINFO = std::mem::zeroed();
+        i.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if m.is_null() || GetMonitorInfoW(m, &mut i) == 0 { return None; }
+        Some([i.rcWork.left, i.rcWork.top, i.rcWork.right, i.rcWork.bottom, (i.dwFlags & 1) as i32])
+    }
+}
+/// Поза Windows місце вікна вирішує система. Для перевірки: SHYBKA_AREA="0 0 1920 1040".
+#[cfg(not(windows))]
+pub fn area_at(x: i32, y: i32) -> Option<[i32; 5]> {
+    let v: Vec<i32> = std::env::var("SHYBKA_AREA").ok()?.split(' ').filter_map(|n| n.parse().ok()).collect();
+    let [l, t, r, b] = v[..] else { return None };
+    (x + 240 > l && x + 20 < r && y + 30 > t && y + 4 < b).then_some([l, t, r, b, 1])
+}
+/// Відкриває теку й виділяє в ній файл.
+pub fn reveal(file: &Path) -> bool {
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn().is_ok() }
+    #[cfg(target_os = "macos")]
+    { Command::new("open").arg("-R").arg(file).spawn().is_ok() }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { file.parent().is_some_and(|d| Command::new("xdg-open").arg(d).spawn().is_ok()) }
+}
+
 /// Економна й потужна відеокарти. Якщо карта одна, друга назва порожня.
 #[cfg(windows)]
 pub fn gpus() -> (String, String) {
@@ -157,5 +190,32 @@ mod tests {
         assert_eq!(super::gpu_text("", 2), "GpuPreference=2;");
         assert_eq!(super::gpu_text("SwapEffectUpgradeEnable=1;GpuPreference=1;", 2), "SwapEffectUpgradeEnable=1;GpuPreference=2;");
         assert_eq!(super::gpu_text("GpuPreference=1;", 0), "");
+    }
+}
+
+/// Кожен потік у Linux бере пам'ять зі своєї купи, і звільнене в одній не придатне для іншої. Двох досить, читання не сповільнюється.
+pub fn thrifty() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn mallopt(param: i32, value: i32) -> i32; }
+        // M_ARENA_MAX
+        unsafe { mallopt(-8, 2); }
+    }
+}
+
+/// Linux лишає звільнену пам'ять за програмою: після сотень переглянутих моделей набігало пів гігабайта. Просимо повернути її,
+/// коли нова модель уже на екрані. В інших системах це робиться само.
+pub fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        static WAIT: AtomicBool = AtomicBool::new(false);
+        if WAIT.swap(true, Ordering::Relaxed) { return; }
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            WAIT.store(false, Ordering::Relaxed);
+            unsafe { malloc_trim(0); }
+        });
     }
 }

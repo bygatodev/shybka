@@ -279,15 +279,16 @@ void glTFImporter::ImportMeshes(Asset &r) {
 
             if (attr.position.size() > 0 && attr.position[0]) {
                 aim->mNumVertices = attr.position[0]->count;
-                attr.position[0]->ExtractData(aim->mVertices);
+                // Shybka: a damaged file may promise vertices it does not have
+                if (!attr.position[0]->ExtractData(aim->mVertices)) throw DeadlyImportError("GLTF: mesh \"", mesh.id, "\" has no positions");
             }
 
-            if (attr.normal.size() > 0 && attr.normal[0]) {
+            if (attr.normal.size() > 0 && attr.normal[0] && attr.normal[0]->count == aim->mNumVertices) {
                 attr.normal[0]->ExtractData(aim->mNormals);
             }
 
             for (size_t tc = 0; tc < attr.texcoord.size() && tc < AI_MAX_NUMBER_OF_TEXTURECOORDS; ++tc) {
-                const bool extracted = attr.texcoord[tc] && attr.texcoord[tc]->ExtractData(aim->mTextureCoords[tc]);
+                const bool extracted = attr.texcoord[tc] && attr.texcoord[tc]->count >= aim->mNumVertices && attr.texcoord[tc]->ExtractData(aim->mTextureCoords[tc]);
                 if (!extracted) {
                     // meshes owns the partially built aiMesh objects via unique_ptr,
                     // so unwinding this exception frees them automatically.

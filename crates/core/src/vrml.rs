@@ -1,5 +1,5 @@
 //! VRML 1.0 і 2.0 (.wrl): сітки, прості тіла, перетворення та кольори матеріалів.
-use crate::load::Part;
+use crate::load::{polygon, Part};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -100,11 +100,12 @@ impl<'a> P<'a> {
 
 /// Стан VRML 1.0: останні координати й матеріал діють на наступні фігури.
 #[derive(Clone, Default)]
-struct State { steps: Rc<std::cell::Cell<u32>>, m: Mat4, pts: Option<Rc<Node>>, color: Option<[u8; 3]> }
+struct State { steps: Rc<std::cell::Cell<u32>>, tris: Rc<std::cell::Cell<usize>>, m: Mat4, pts: Option<Rc<Node>>, color: Option<[u8; 3]> }
 
 fn rgb(v: &[f32]) -> Option<[u8; 3]> { (v.len() >= 3).then(|| [v[0], v[1], v[2]].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)) }
 
 fn emit(out: &mut Vec<Part>, st: &State, pos: Vec<Vec3>, idx: Vec<u32>, col: Vec<[u8; 3]>) {
+    st.tris.set(st.tris.get() + idx.len() / 3);
     let pos = pos.iter().map(|p| { let p = st.m.transform_point3(*p); [p.x, -p.z, p.y] }).collect();
     let p = Part { name: String::new(), color: st.color, hidden: false, pos, idx, ..Default::default() };
     out.push(if col.is_empty() { p } else { crate::load::colorize(p, col) });
@@ -125,16 +126,18 @@ fn shape(n: &Node, st: &State, out: &mut Vec<Part>) {
             let per_face = n.f("colorPerVertex", 1.0) == 0.0;
             let ci = n.n("colorIndex");
             let cw = n.f("ccw", 1.0) == 0.0;
-            let (mut idx, mut col, mut poly, mut face) = (vec![], vec![], vec![], 0usize);
+            let (mut idx, mut col, mut poly, mut face, mut corner) = (vec![], vec![], vec![], 0usize, 0usize);
             for v in n.n("coordIndex").iter().chain(&[-1.0]) {
                 if *v >= 0.0 { poly.push(*v as u32); continue; }
-                for k in 2..poly.len() {
-                    idx.extend(if cw { [poly[0], poly[k], poly[k - 1]] } else { [poly[0], poly[k - 1], poly[k]] });
+                polygon(poly.len(), |k| pos.get(poly[k] as usize).copied().unwrap_or(Vec3::NAN), |t| {
+                    let [a, b, c] = t.map(|k| poly[k]);
+                    idx.extend(if cw { [a, c, b] } else { [a, b, c] });
                     if !cols.is_empty() {
-                        let i = if per_face { ci.get(face).map_or(face, |c| *c as usize) } else { poly[0] as usize };
+                        let i = if per_face { ci.get(face).map_or(face, |c| *c as usize) } else { ci.get(corner + t[0]).map_or(a as usize, |c| *c as usize) };
                         col.push(cols.get(i).copied().unwrap_or(cols[0]));
                     }
-                }
+                });
+                corner += poly.len() + 1;
                 if !poly.is_empty() { face += 1; }
                 poly.clear();
             }
@@ -155,7 +158,7 @@ fn shape(n: &Node, st: &State, out: &mut Vec<Part>) {
 fn walk(n: &Rc<Node>, st: &mut State, out: &mut Vec<Part>, depth: u32) {
     // Той самий вузол можна вставляти багато разів, тож обхід порожніх груп не мав би кінця.
     st.steps.set(st.steps.get() + 1);
-    if depth > 200 || out.len() > 20_000 || st.steps.get() > 1_000_000 { return; }
+    if depth > 200 || out.len() > 20_000 || st.steps.get() > 1_000_000 || st.tris.get() > crate::load::MAX_TRIS { return; }
     match n.kind.as_str() {
         "Transform" => {
             let (c, so) = (n.v3("center", Vec3::ZERO), n.rot("scaleOrientation"));

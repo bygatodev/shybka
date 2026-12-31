@@ -67,4 +67,8 @@
   !insertmacro ${M} "ter" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0040}"
   !insertmacro ${M} "q3o" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0041}"
   !insertmacro ${M} "q3s" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0042}"
+  !insertmacro ${M} "f3z" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0043}"
+  !insertmacro ${M} "sldasm" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0044}"
+  !insertmacro ${M} "x_t" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0045}"
+  !insertmacro ${M} "xmt_txt" "{8E2F6D1A-5C47-4B0E-9A3D-6F0B3D0E0046}"
 !macroend

@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// `assets/update.pub`: один або два відкриті ключі, основний і запасний, по рядку. Підпис приймаємо від будь-якого.
 /// Адреса й ключ для перевірки в тестовій збірці задаються змінними під час компіляції.
 const BASE: &str = match option_env!("SHYBKA_TEST_BASE") { Some(b) => b, None => "https://github.com/bygatodev/shybka/releases" };
-const KEY: &str = match option_env!("SHYBKA_TEST_KEY") { Some(k) => k, None => "0fc6f056b39d0e463087ed0df768ee5b7f208644b78ea1d7a3238fa1d3b2db2c" };
+const KEY: &str = match option_env!("SHYBKA_TEST_KEY") { Some(k) => k, None => include_str!("../assets/update.pub") };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, PartialEq)]
@@ -32,8 +33,8 @@ fn parse(raw: &str, key: &str) -> Option<Info> {
     let raw = raw.trim().replace('\r', "");
     let at = raw.rfind("\nsig ")? + 1;
     let (body, sig) = (&raw[..at], raw[at + 4..].trim());
-    let key = ed25519_compact::PublicKey::from_slice(&hex(key)?).ok()?;
-    key.verify(body, &ed25519_compact::Signature::from_slice(&hex(sig)?).ok()?).ok()?;
+    let sig = ed25519_compact::Signature::from_slice(&hex(sig)?).ok()?;
+    if !key.split_whitespace().filter_map(|k| ed25519_compact::PublicKey::from_slice(&hex(k)?).ok()).any(|k| k.verify(body, &sig).is_ok()) { return None; }
     let mut it = body.lines();
     if it.next()? != "shybka-update 1" { return None; }
     let mut i = Info { version: String::new(), size: 0, sha: vec![], uk: vec![], en: vec![], raw: raw.clone() };
@@ -173,6 +174,9 @@ mod tests {
         assert!(parse(raw.replace('\n', "\r\n").trim(), &key).is_some());
         for (a, b) in [("1.2.3", "1.2.4"), ("size 10", "size 11"), ("abab", "abac"), ("sig ", "sig 00")] { assert!(parse(&raw.replacen(a, b, 1), &key).is_none(), "{a}"); }
         assert!(parse(&raw, KEY).is_none());
+        // Основний ключ і запасний: досить одного.
+        for two in [format!("{}\n{key}\n", KEY.trim()), format!("{key}\r\n{}", KEY.trim())] { assert!(parse(&raw, &two).is_some()); }
+        assert!(parse(&raw, "").is_none());
         assert!(parse("", &key).is_none() && parse("\nsig zz", &key).is_none());
         let (bad, key) = signed("shybka-update 1\nversion 1.2\nsize 10\n");
         assert!(parse(&bad, &key).is_none());
@@ -181,6 +185,6 @@ mod tests {
     fn versions_compare_as_numbers() {
         assert!(number("0.10.0") > number("0.9.9") && number("1.0.0") > number("0.99.99"));
         assert!(number("1.0") .is_none() && number("a.b.c").is_none() && number(VERSION).is_some());
-        assert!(hex(KEY).is_some_and(|k| k.len() == 32));
+        assert!((1..=2).contains(&KEY.split_whitespace().count()) && KEY.split_whitespace().all(|k| hex(k).is_some_and(|k| k.len() == 32)));
     }
 }

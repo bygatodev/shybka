@@ -5,6 +5,7 @@
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.uk.png" width="380" alt="Завантажити: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.uk.png" width="380" alt="Завантажити: Linux AppImage"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.uk.png" width="380" alt="Завантажити: Mac Apple silicon"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.uk.png" width="380" alt="Завантажити: Mac Intel"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.uk.png" width="380" alt="Завантажити: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.uk.png" width="380" alt="Завантажити: iPhone, iPad"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.uk.png" width="380" alt="Завантажити: Android, CAD"></a></p>
 <p align="center"><a href="#встановлення">Як встановити</a> · <a href="https://github.com/bygatodev/shybka/releases">Що нового та всі версії</a></p>
 
 ![Шибка з відкритою моделлю](docs/main.uk.png)
@@ -21,7 +22,7 @@
 
 ## Що вміє
 
-- Відкриває 67 типів файлів: від STL, 3MF та OBJ до STEP, IGES і FBX
+- Відкриває 72 типи файлів: від STL, 3MF та OBJ до STEP, IGES і FBX
 - Показує у Провіднику Windows і файлових менеджерах Linux саму модель замість значка файлу
 - Розуміє проєкти Bambu Studio, OrcaSlicer і PrusaSlicer, докладніше [нижче](#проєкти-слайсерів)
 - Тримає останні файли з прев'ю на стартовому екрані
@@ -60,9 +61,11 @@
 | Windows 10, 11 | [Shybka-setup.exe](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe) | Запустіть. Права адміністратора не потрібні |
 | Ubuntu, Debian, Mint | [shybka_amd64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb) | `sudo apt install ./shybka_amd64.deb` |
 | Інші Linux | [Shybka-x86_64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage) | `chmod +x`, далі відкрити |
+| Linux на ARM (Raspberry Pi та інші, 64 біти) | [shybka_arm64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_arm64.deb) або [Shybka-aarch64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-aarch64.AppImage) | Так само, як вище |
 | Mac з Apple silicon (M1 і новіші) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Перетягніть Шибку в Applications, далі див. нижче |
 | Mac з Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | Так само |
-| Android 8 і новіший, 64 біти | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Відкрийте файл і дозвольте встановлення |
+| Android 8 і новіший | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Відкрийте файл і дозвольте встановлення |
+| Android, CAD-формати | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | Окрема програма «Шибка КАД», близько 195 МБ. Стоїть поруч зі звичайною |
 | iPhone, iPad (iOS 14 і новіша) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Через AltStore, SideStore або Sideloadly, див. нижче |
 
 Програма поки не має платних сертифікатів, тож кожна система обережна по-своєму:
@@ -73,7 +76,7 @@
 
 Якщо не хочете довіряти готовому файлу, зберіть програму самі, як описано нижче.
 
-Чим версії різняться: CAD-формати є у Windows, Linux і Mac, а на телефонах і планшетах їх немає. Автооновлення й ремонт прев'ю - лише у Windows.
+Чим версії різняться: CAD-формати є у Windows, Linux і Mac. На Android їх читає окрема програма «Шибка КАД», а на iPhone та iPad їх поки немає. Автооновлення й ремонт прев'ю - лише у Windows.
 
 ## Оновлення і приватність
 
@@ -84,7 +87,7 @@
 Повний перелік у `crates/core/src/formats.rs`.
 
 - **3D-друк і сітки:** STL, 3MF (зокрема проєкти Bambu Studio, OrcaSlicer і PrusaSlicer), OBJ, PLY, OFF, AMF, GLB, glTF
-- **CAD:** STEP, IGES, FreeCAD, Rhino 3DM, Fusion 360 F3D, SolidWorks SLDPRT, Inventor IPT, CATIA CATPart, NX PRT, Solid Edge, Alibre, ACIS SAT, eDrawings, Creo View, OpenUSD
+- **CAD:** STEP, IGES, FreeCAD, Rhino 3DM, Fusion 360 F3D/F3Z, SolidWorks SLDPRT/SLDASM, Inventor IPT, CATIA CATPart, NX PRT, Solid Edge, Alibre, ACIS SAT, eDrawings, Creo View, Parasolid X_T, IronCAD ICS, OpenUSD
 - **3D-графіка:** FBX, DAE, 3DS, Blender, LightWave, X, X3D, VRML, IFC, DXF та інші
 
 Збірки SolidWorks, Inventor і NX, деталі яких лежать в окремих файлах, не підтримуються. Файли Parasolid X_T і деталі Creo теж.
@@ -131,6 +134,8 @@
 | Зберегти як / скопіювати знімок | Ctrl+S / Ctrl+C |
 | Кольори моделі або все сірим | C |
 | Відкрити / перечитати файл / на весь екран | O / F5 / F11 |
+| Більші або менші кнопки й текст / звичайний розмір | Ctrl+плюс, Ctrl+мінус / Ctrl+0 |
+| Уся ця підказка в програмі | F1 |
 
 Звикли рухати модель лівою кнопкою? Виберіть у налаштуваннях **Миша: Навпаки**. На Mac замість Ctrl - Cmd.
 
@@ -150,9 +155,10 @@
 - `src/lang.rs` - усі тексти двома мовами
 - `crates/setup` - вікно встановлення в стилі програми
 - `src/phone.rs`, `src/droid.rs`, `src/ios.rs` - мобільний інтерфейс і зв'язок з Android та iOS
-- `crates/key` - програма автора для підпису випусків. Ключів у репозиторії немає
+- `src/help.rs` - вікно «Клавіші й миша» і звіт про помилку
+- `assets/update.pub` - відкриті ключі оновлень. Таємних ключів у репозиторії немає
 - `linux`, `mac`, `android`, `ios`, `apple` - пакунки для інших систем
-- `vendor/eframe` - eframe з підтримкою старих версій OpenGL
+- `vendor/eframe` - eframe з підтримкою старих версій OpenGL і меншим навантаженням на процесор (`CHANGES.md`)
 - `vendor/assimp` - бібліотека Assimp для форматів 3D-графіки
 
 ## Ліцензія

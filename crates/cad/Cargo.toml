@@ -1,6 +1,6 @@
 [package]
 name = "shybka-cad"
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 authors = ["gato"]
 license = "Apache-2.0"
@@ -14,8 +14,8 @@ crate-type = ["cdylib"]
 shybka-core = { path = "../core" }
 glam = "0.30"
 # CAD-формати: точна геометрія та її перетворення на трикутники.
-cadmpeg-core = "=0.7.8"
-cadmpeg-ir = "=0.7.8"
-cadmpeg-registry = { version = "=0.7.8", default-features = false, features = ["fcstd", "f3d", "inventor", "solidedge", "sldprt", "catia", "nx", "rhino", "step", "iges", "sat", "pvz", "edrawings", "alibre", "usd"] }
-cadmpeg-tessellate = "=0.7.8"
+cadmpeg-core = "=0.7.17"
+cadmpeg-ir = "=0.7.17"
+cadmpeg-registry = { version = "=0.7.17", default-features = false, features = ["fcstd", "f3d", "inventor", "solidedge", "sldprt", "catia", "nx", "rhino", "step", "iges", "sat", "pvz", "edrawings", "alibre", "usd", "xt", "ironcad"] }
+cadmpeg-tessellate = "=0.7.17"
 

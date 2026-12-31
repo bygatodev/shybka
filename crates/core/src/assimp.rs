@@ -1,5 +1,5 @@
 //! Формати 3D-графіки через Assimp.
-use crate::load::{beside, Part, Texture};
+use crate::load::{allowed, beside, Part, Texture, MAX_TRIS};
 use glam::{Mat4, Vec3};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::collections::HashMap;
@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 type Cb = unsafe extern "C" fn(*mut c_void, *const c_char, *const f32, *const f32, usize, *const u32, usize, *const f32, *const f32, *const f32, i32);
+type OkCb = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
 type TexCb = unsafe extern "C" fn(*mut c_void, i32, *const c_char, *const u8, usize, u32, u32);
 /// Що збирається за час обходу сцени.
 struct Out<'a> { parts: Vec<Part>, tex: HashMap<i32, Option<Arc<Texture>>>, path: Option<&'a Path> }
 extern "C" {
-    fn shybka_import(path: *const c_char, data: *const u8, len: usize, hint: *const c_char, ctx: *mut c_void, cb: Cb, tcb: TexCb, unit: *mut f64, err: *mut c_char, cap: usize) -> i32;
+    fn shybka_import(path: *const c_char, data: *const u8, len: usize, hint: *const c_char, ctx: *mut c_void, cb: Cb, tcb: TexCb, ok: OkCb, limit: usize, unit: *mut f64, err: *mut c_char, cap: usize) -> i32;
 }
 
 unsafe extern "C" fn take(ctx: *mut c_void, name: *const c_char, m: *const f32, pos: *const f32, nv: usize, idx: *const u32, ni: usize, rgb: *const f32, vcol: *const f32, uv: *const f32, tex: i32) {
@@ -32,6 +33,11 @@ unsafe extern "C" fn take(ctx: *mut c_void, name: *const c_char, m: *const f32, 
         vcol: if vcol.is_null() { vec![] } else { std::slice::from_raw_parts(vcol, nv * 4).chunks_exact(4).map(|c| [to8(c[0]), to8(c[1]), to8(c[2]), 255]).collect() }, ..Default::default() });
 }
 
+/// Чи дати Assimp відкрити файл: сама модель або те, на що вона посилається.
+unsafe extern "C" fn may(ctx: *mut c_void, path: *const c_char) -> i32 {
+    let out = &*(ctx as *const Out);
+    out.path.is_some_and(|m| allowed(m, Path::new(&*CStr::from_ptr(path).to_string_lossy()))) as i32
+}
 unsafe extern "C" fn take_tex(ctx: *mut c_void, id: i32, path: *const c_char, data: *const u8, len: usize, w: u32, h: u32) {
     let out = &mut *(ctx as *mut Out);
     let t = if data.is_null() {
@@ -51,7 +57,7 @@ pub fn load(data: &[u8], path: Option<&Path>, ext: &str) -> Result<Vec<Part>, St
     let mut out = Out { parts: vec![], tex: HashMap::new(), path };
     let (mut unit, mut err) = (0f64, [0 as c_char; 512]);
     let ok = unsafe {
-        shybka_import(cpath.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()), data.as_ptr(), data.len(), hint.as_ptr(), &mut out as *mut _ as *mut c_void, take, take_tex, &mut unit, err.as_mut_ptr(), err.len())
+        shybka_import(cpath.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()), data.as_ptr(), data.len(), hint.as_ptr(), &mut out as *mut _ as *mut c_void, take, take_tex, may, MAX_TRIS, &mut unit, err.as_mut_ptr(), err.len())
     };
     if ok == 0 {
         let e = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();

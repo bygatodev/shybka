@@ -3,7 +3,7 @@
 
 [package]
 name = "shybka-android"
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 authors = ["gato"]
 license = "Apache-2.0"
@@ -16,6 +16,8 @@ crate-type = ["cdylib"]
 [features]
 default = ["mobile"]
 mobile = []
+# Окрема програма «Шибка КАД»: `KAD=1 ./build.sh`.
+kad = ["shybka-core/cad"]
 ios = []
 
 [dependencies]

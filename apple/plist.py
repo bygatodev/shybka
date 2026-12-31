@@ -6,7 +6,7 @@ import plistlib, re, sys, pathlib
 kind, ver, num, out = sys.argv[1:5]
 src = (pathlib.Path(__file__).parent.parent / "crates/core/src/formats.rs").read_text()
 groups = re.findall(r'\("[^"]+", (\w+), &\[([^\]]*)\]\)', src)
-exts = [e for reader, l in groups if not (kind == "ios" and reader == "Cad") for e in re.findall(r'"([^"]+)"', l)]
+exts = [e for reader, l in groups if not (kind == "ios" and reader == "Cad") for e in re.findall(r'"([^"]+)"', l) if e != "ics"]  # .ics - ще й календар
 assert "stl" in exts and "3mf" in exts and (kind == "ios" or "step" in exts)
 # Типи, які система вже знає. Решту описуємо самі.
 KNOWN = {"stl": "public.standard-tesselated-geometry-format", "obj": "public.geometry-definition-format", "ply": "public.polygon-file-format",

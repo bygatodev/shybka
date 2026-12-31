@@ -28,13 +28,14 @@ B=[('windows','win','Windows','Free, about 50 MB, no admin rights','Windows','10
 ('mac-arm','mac','Mac','Apple silicon, M1 and newer','Mac Apple silicon','M1 and newer'),
 ('mac-intel','imac','Mac','Intel, macOS 11 and newer','Mac Intel','macOS 11 and newer'),
 ('android','phone','Android','Android 8 and newer','Android','Android 8 and newer'),
+('android-cad','phone','Android','STEP, IGES, SLDPRT and other CAD','Android CAD','STEP, IGES, SLDPRT'),
 ('ios','pad','iPhone','And iPad, via AltStore or Sideloadly','iPhone, iPad','Via AltStore or Sideloadly')]
 def make(out,left,title,sub,right=None):
     t,w=text(title,160,75,50,600,K); s,w2=text(sub,160,124,31,400,K); assert max(w,w2)+160<(740 if not right else 650),(title,w,w2)
     r=f'<g transform="translate(628,44)">{I[right]}</g>' if right else ''
     svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="760" height="168"><rect x="4" y="4" width="752" height="160" rx="32" fill="#FFCC00"/><g transform="translate(52,44)">{I[left]}</g>{t}{s}{r}</svg>'
     subprocess.run(['rsvg-convert','-o',out],input=svg.encode(),check=True)
-UK={'windows':'10 та 11, без прав адміна','linux-deb':'Ubuntu, Debian, Mint','linux-appimage':'Будь-яка інша система','mac-arm':'M1 і новіші','mac-intel':'macOS 11 і новіші','android':'Android 8 і новіший','ios':'Через AltStore чи Sideloadly'}
+UK={'windows':'10 та 11, без прав адміна','linux-deb':'Ubuntu, Debian, Mint','linux-appimage':'Будь-яка інша система','mac-arm':'M1 і новіші','mac-intel':'macOS 11 і новіші','android':'Android 8 і новіший','android-cad':'STEP, IGES, SLDPRT','ios':'Через AltStore чи Sideloadly'}
 for k,i,a,sa,b,sb in B:
     n='download' if k=='windows' else 'get-'+k
     make(f'{D}/{n}.png','arrow',b,sb,i); make(f'{D}/{n}.uk.png','arrow',b,UK[k],i)

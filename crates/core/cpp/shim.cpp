@@ -1,9 +1,11 @@
 // Тонкий місток до Assimp: обходить сцену й віддає кожну сітку одним викликом.
+#include <assimp/DefaultIOSystem.h>
 #include <assimp/Importer.hpp>
 #include <assimp/config.h>
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -11,21 +13,87 @@
 #include <string>
 #include <vector>
 
+/// Прибирає зі сцени все, що показує повз межі: зіпсований файл інакше закрив би програму під час обробки.
+/// Кістки й морфи не показуємо, тож вони лише займали б пам'ять.
+static void clean(aiScene* s) {
+    for (unsigned i = 0; i < s->mNumMeshes; i++) {
+        aiMesh* a = s->mMeshes[i];
+        if (!a) continue;
+        if (a->mBones) { for (unsigned b = 0; b < a->mNumBones; b++) delete a->mBones[b]; delete[] a->mBones; }
+        a->mBones = nullptr; a->mNumBones = 0;
+        if (a->mAnimMeshes) { for (unsigned b = 0; b < a->mNumAnimMeshes; b++) delete a->mAnimMeshes[b]; delete[] a->mAnimMeshes; }
+        a->mAnimMeshes = nullptr; a->mNumAnimMeshes = 0;
+        const unsigned nv = a->mVertices ? a->mNumVertices : 0;
+        unsigned keep = 0;
+        for (unsigned f = 0; f < a->mNumFaces && a->mFaces; f++) {
+            aiFace& x = a->mFaces[f];
+            bool ok = x.mNumIndices > 0 && x.mIndices;
+            for (unsigned k = 0; ok && k < x.mNumIndices; k++) ok = x.mIndices[k] < nv;
+            if (!ok) continue;
+            std::swap(a->mFaces[keep].mNumIndices, x.mNumIndices);
+            std::swap(a->mFaces[keep].mIndices, x.mIndices);
+            keep++;
+        }
+        a->mNumFaces = keep;
+    }
+    // Порожні сітки обробка не чекає, тож лишаємо тільки справжні й переписуємо номери у вузлах.
+    std::vector<unsigned> to(s->mNumMeshes, UINT_MAX);
+    unsigned n = 0;
+    for (unsigned i = 0; i < s->mNumMeshes; i++) {
+        aiMesh* a = s->mMeshes[i];
+        s->mMeshes[i] = nullptr;
+        if (!a || !a->mNumFaces) { delete a; continue; }
+        to[i] = n;
+        s->mMeshes[n++] = a;
+    }
+    s->mNumMeshes = n;
+    std::vector<aiNode*> stack{s->mRootNode};
+    while (!stack.empty()) {
+        aiNode* d = stack.back();
+        stack.pop_back();
+        unsigned k = 0;
+        for (unsigned i = 0; i < d->mNumMeshes && d->mMeshes; i++) if (d->mMeshes[i] < to.size() && to[d->mMeshes[i]] != UINT_MAX) d->mMeshes[k++] = to[d->mMeshes[i]];
+        d->mNumMeshes = k;
+        k = 0;
+        for (unsigned i = 0; i < d->mNumChildren && d->mChildren; i++) if (d->mChildren[i]) { d->mChildren[k++] = d->mChildren[i]; stack.push_back(d->mChildren[i]); }
+        d->mNumChildren = k;
+    }
+}
+
+extern "C" typedef int (*shybka_ok)(void* ctx, const char* path);
+/// Файли, на які посилається модель, спершу перевіряє програма: чужих комп'ютерів і пристроїв не чіпаємо.
+class Guard : public Assimp::IOSystem {
+    Assimp::DefaultIOSystem disk; void* ctx; shybka_ok ok;
+public:
+    Guard(void* c, shybka_ok f) : ctx(c), ok(f) {}
+    bool Exists(const char* p) const override { return p && ok(ctx, p) && disk.Exists(p); }
+    char getOsSeparator() const override { return disk.getOsSeparator(); }
+    Assimp::IOStream* Open(const char* p, const char* mode = "rb") override { return p && ok(ctx, p) ? disk.Open(p, mode) : nullptr; }
+    void Close(Assimp::IOStream* f) override { disk.Close(f); }
+    bool ComparePaths(const char* a, const char* b) const override { return disk.ComparePaths(a, b); }
+};
+
 extern "C" {
 typedef void (*shybka_mesh)(void* ctx, const char* name, const float* m, const float* pos, size_t nv,
                          const uint32_t* idx, size_t ni, const float* rgb, const float* vcol, const float* uv, int tex);
 typedef void (*shybka_tex)(void* ctx, int id, const char* path, const uint8_t* data, size_t len, unsigned w, unsigned h);
 
-int shybka_import(const char* path, const uint8_t* data, size_t len, const char* hint, void* ctx, shybka_mesh cb, shybka_tex tcb,
+int shybka_import(const char* path, const uint8_t* data, size_t len, const char* hint, void* ctx, shybka_mesh cb, shybka_tex tcb, shybka_ok ok, size_t limit,
                double* unit, char* err, size_t cap) {
     auto fail = [&](const char* s) { std::strncpy(err, s ? s : "", cap - 1); err[cap - 1] = 0; return 0; };
     try {
         Assimp::Importer imp;
+        imp.SetIOHandler(new Guard(ctx, ok));
         imp.SetPropertyInteger(AI_CONFIG_PP_SBP_REMOVE, aiPrimitiveType_POINT | aiPrimitiveType_LINE);
         imp.SetPropertyBool(AI_CONFIG_IMPORT_FBX_PRESERVE_PIVOTS, false);
         imp.SetPropertyBool(AI_CONFIG_IMPORT_NO_SKELETON_MESHES, true);
         const unsigned flags = aiProcess_Triangulate | aiProcess_SortByPType;
-        const aiScene* s = path ? imp.ReadFile(path, flags) : imp.ReadFileFromMemory(data, len, flags, hint);
+        const aiScene* s = path ? imp.ReadFile(path, 0) : imp.ReadFileFromMemory(data, len, 0, hint);
+        if (!s || !s->mRootNode) return fail(imp.GetErrorString());
+        clean(const_cast<aiScene*>(s));
+        // Нічого не лишилося: відповідь про порожній файл дасть сама програма.
+        if (!s->mNumMeshes) return 1;
+        s = imp.ApplyPostProcessing(flags);
         if (!s || !s->mRootNode) return fail(imp.GetErrorString());
         if (s->mMetaData) {
             float f; double d;
@@ -47,14 +115,14 @@ int shybka_import(const char* path, const uint8_t* data, size_t len, const char*
         }
         size_t total = 0;
         std::function<void(const aiNode*, aiMatrix4x4, int)> walk = [&](const aiNode* n, aiMatrix4x4 m, int depth) {
-            if (depth > 256 || total > 150000000) return;
+            if (depth > 256 || total > limit) return;
             m = m * n->mTransformation;
             for (unsigned i = 0; i < n->mNumMeshes; i++) {
                 const aiMesh* a = s->mMeshes[n->mMeshes[i]];
                 idx.clear();
                 for (unsigned f = 0; f < a->mNumFaces; f++)
                     if (a->mFaces[f].mNumIndices == 3) idx.insert(idx.end(), a->mFaces[f].mIndices, a->mFaces[f].mIndices + 3);
-                if (idx.empty()) continue;
+                if (idx.empty() || !a->mVertices) continue;
                 total += idx.size() / 3;
                 rgba.clear();
                 if (a->mColors[0]) for (unsigned v = 0; v < a->mNumVertices; v++) {

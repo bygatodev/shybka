@@ -7,7 +7,7 @@ use crate::update::State;
 use shybka_core::export;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Menu { None, Apps, Save, Shot, Settings, Fils, Plates, News }
+pub enum Menu { None, Apps, Save, Shot, Settings, Fils, Plates, News, Help, Crash }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shot { Copy, Save }
 /// Стан прев'ю у Провіднику.
@@ -29,6 +29,7 @@ impl App {
     pub fn toggle(&mut self, m: Menu) { self.menu = if self.menu == m { Menu::None } else { m }; }
     /// Закриває меню клацанням повз нього.
     pub fn dismiss(&mut self, ctx: &egui::Context, area: Rect, bar: Rect) {
+        self.at.menu = Some(area);
         if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !area.contains(q) && !bar.contains(q))) { self.menu = Menu::None; }
     }
     pub fn say(&mut self, text: String, bad: bool) { self.toast = Some((text, bad, Instant::now())); }
@@ -273,9 +274,9 @@ impl App {
         }
         if self.previews == Previews::Unknown && !self.previews_asked && (cfg!(windows) || std::env::var_os("SHYBKA_PREVIEWS").is_some()) { self.previews_asked = true; self.run_previews("--previews-check", true); }
         // У низькому вікні налаштування гортаються.
-        let room = (ctx.content_rect().height() - 100.0).max(160.0);
-        let area = egui::Area::new("settings".into()).order(egui::Order::Foreground).fixed_pos(pos2(bar.left(), bar.bottom() + 8.0)).show(ctx, |ui| self.card().inner_margin(Margin::same(14)).show(ui, |ui| egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
-            ui.set_width(W);
+        let room = (self.at.floor(10.0..W + 40.0, ctx.content_rect().height()) - bar.bottom() - 38.0).max(160.0);
+        let area = egui::Area::new("settings".into()).order(egui::Order::Foreground).fixed_pos(pos2(bar.left(), bar.bottom() + 8.0)).show(ctx, |ui| self.card().inner_margin(Margin { left: 14, right: 5, top: 14, bottom: 14 }).show(ui, |ui| egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
+            ui.set_width(W + 9.0); // смужка гортання стоїть поруч із кнопками, а не на них
             ui.spacing_mut().item_spacing.y = 6.0;
             let line = |ui: &mut egui::Ui| { ui.add_space(3.0); ui.add_sized(vec2(W, 1.0), egui::Separator::default().horizontal().spacing(1.0)); ui.add_space(3.0); };
 
@@ -314,6 +315,7 @@ impl App {
                 Some(_) => self.word_row(ui, tr("Відеокарта"), &card, p.dim),
                 None => self.word_row(ui, tr("Відеокарта"), tr("Шукаю…"), p.dim),
             }
+            self.zoom_row(ui);
             const LANGS: [&str; 3] = ["auto", "uk", "en"];
             let now = LANGS.iter().position(|l| *l == setting("lang")).unwrap_or(0);
             if let Some(n) = self.pick_row(ui, tr("Мова"), &[tr("Авто"), "Українська", "English"], now) {
@@ -344,6 +346,8 @@ impl App {
                 }
             }
             line(ui);
+            if self.action(ui, tr("Клавіші й миша"), W, false) { self.menu = Menu::Help; }
+            ui.add_space(2.0);
             if self.fresh.is_none() && update::supported() { return self.updates(ui); }
             // Номер версії відкриває «Що нового».
             let (r, resp) = ui.allocate_exact_size(vec2(W, 16.0), Sense::click());
@@ -451,6 +455,29 @@ impl App {
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.0), self.pal().text);
         self.segments_at(ui, text, Rect::from_min_max(pos2(r.right() - PICK, r.top() + 2.0), pos2(r.right(), r.bottom() - 2.0)), names, now)
     }
+    /// Масштаб кнопок і літер: менше, поточний, більше. Клацання по числу повертає звичайний.
+    fn zoom_row(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal();
+        let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, tr("Масштаб"), FontId::proportional(13.0), p.text);
+        let r = Rect::from_min_max(pos2(r.right() - PICK, r.top() + 2.0), pos2(r.right(), r.bottom() - 2.0));
+        ui.painter().rect_filled(r, 7.0, p.hover);
+        let real = (self.base * 100.0).round() as u16;
+        let side = 56.0;
+        for (i, x0, x1) in [(-1, r.left(), r.left() + side), (0, r.left() + side, r.right() - side), (1, r.right() - side, r.right())] {
+            let q = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
+            let can = match i { -1 => self.zoom > ZOOMS[0], 0 => self.zoom != 100, _ => self.zoom < ZOOMS[ZOOMS.len() - 1] && real >= self.zoom };
+            let resp = ui.interact(q, ui.id().with(("zoom", i)), if can { Sense::click() } else { Sense::hover() });
+            if can && resp.hovered() { ui.painter().rect_filled(q.shrink(2.0), 5.5, p.border); }
+            let (c, s) = (q.center(), Stroke::new(1.8_f32, if can { p.text } else { p.dim.gamma_multiply(0.6) }));
+            if i == 0 { ui.painter().text(c, Align2::CENTER_CENTER, format!("{real}%"), bold(12.5), p.text); } else {
+                ui.painter().line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], s);
+                if i == 1 { ui.painter().line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], s); }
+            }
+            let resp = resp.on_hover_text(match i { -1 => tr("Менше (Ctrl і мінус)"), 0 => tr("Звичайний (Ctrl+0)"), _ => tr("Більше (Ctrl і плюс)") });
+            if can && resp.clicked() { self.zoom_by(i); }
+        }
+    }
     fn word_row(&self, ui: &mut egui::Ui, text: &str, value: &str, col: Color32) {
         let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.0), self.pal().text);
@@ -480,7 +507,7 @@ impl App {
         ui.set_max_width(W);
         ui.add(egui::Label::new(RichText::new(msg(text)).size(12.0).color(self.pal().dim)).wrap());
     }
-    fn action(&self, ui: &mut egui::Ui, text: &str, w: f32, main: bool) -> bool {
+    pub fn action(&self, ui: &mut egui::Ui, text: &str, w: f32, main: bool) -> bool {
         let p = self.pal();
         let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
         let fill = match (main, resp.hovered()) { (true, false) => YELLOW, (true, true) => c(255, 217, 64), (false, true) => p.border, _ => p.hover };

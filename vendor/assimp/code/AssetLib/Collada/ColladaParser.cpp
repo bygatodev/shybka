@@ -1867,11 +1867,11 @@ size_t ColladaParser::ReadPrimitives(XmlNode &node, Mesh &pMesh, std::vector<Inp
     // For continued primitives, the given count is actually the number of <p>'s inside the parent tag
     if (pPrimType == Prim_TriStrips) {
         size_t numberOfVertices = indices.size() / numOffsets;
-        numPrimitives = numberOfVertices - 2;
+        numPrimitives = numberOfVertices < 2 ? 0 : numberOfVertices - 2;
     }
     if (pPrimType == Prim_LineStrip) {
         size_t numberOfVertices = indices.size() / numOffsets;
-        numPrimitives = numberOfVertices - 1;
+        numPrimitives = numberOfVertices < 1 ? 0 : numberOfVertices - 1;
     }
 
     pMesh.mFaceSize.reserve(numPrimitives);
@@ -1902,6 +1902,7 @@ size_t ColladaParser::ReadPrimitives(XmlNode &node, Mesh &pMesh, std::vector<Inp
             ReadPrimTriStrips(numOffsets, perVertexOffset, pMesh, pPerIndexChannels, currentPrimitive, indices);
             break;
         case Prim_Polylist:
+            if (currentPrimitive >= pVCount.size()) throw DeadlyImportError("Too few vertex counts in <vcount>");
             numPoints = pVCount[currentPrimitive];
             for (size_t currentVertex = 0; currentVertex < numPoints; currentVertex++)
                 CopyVertex(polylistStartVertex + currentVertex, numOffsets, 1, perVertexOffset, pMesh, pPerIndexChannels, 0, indices);
@@ -1935,7 +1936,9 @@ void ColladaParser::CopyVertex(size_t currentVertex, size_t numOffsets, size_t n
     const auto baseOffset = currentPrimitive * numOffsets * numPoints + currentVertex * numOffsets;
 
     // don't overrun the boundaries of the index list
-    ai_assert((baseOffset + numOffsets - 1) < indices.size());
+    if (perVertexOffset >= numOffsets || baseOffset + numOffsets > indices.size()) {
+        throw DeadlyImportError("index offset out of range"); // Shybka: was an assert
+    }
 
     // extract per-vertex channels using the global per-vertex offset
     for (auto it = pMesh.mPerVertexData.begin(); it != pMesh.mPerVertexData.end(); ++it) {
@@ -1987,6 +1990,7 @@ void ColladaParser::ExtractDataObjectFromChannel(const InputChannel &pInput, siz
     // what kind of object exactly we're extracting here
     ai_real obj[4];
     for (size_t c = 0; c < 4; ++c) {
+        if (acc.mOffset + pLocalIndex * acc.mStride + acc.mSubOffset[c] >= acc.mData->mValues.size()) throw DeadlyImportError("Not enough data for accessor");
         obj[c] = dataObject[acc.mSubOffset[c]];
     }
 

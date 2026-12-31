@@ -70,6 +70,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma GCC diagnostic pop
 #endif
 
+#include <set>
 #ifdef ASSIMP_API
 #   include <memory>
 #   include <assimp/DefaultIOSystem.h>
@@ -854,6 +855,7 @@ class LazyDict : public LazyDictBase {
     const char *mExtId; //! ID of the extension defining the dictionary
     Value *mDict; //! JSON dictionary object
     Asset &mAsset; //! The asset instance
+    std::set<std::string> mReading; //! Shybka: ids being read now, guards against cyclic references
 
     void AttachToDocument(Document &doc);
     void DetachFromDocument();

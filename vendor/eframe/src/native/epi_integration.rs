@@ -305,6 +305,15 @@ impl EpiIntegration {
     pub fn post_rendering(&mut self, window: &winit::window::Window) {
         profiling::function_scope!();
         if std::mem::take(&mut self.is_first_frame) {
+            // Shybka: the remembered place, set while the window is still hidden, so that it does not jump.
+            if let Some([x, y, max]) = crate::PLACE.lock().ok().and_then(|mut p| p.take()) {
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                if max == 1 { window.set_maximized(true); }
+            }
+            // Shybka: a frame takes as long as the monitor shows it, a little less so that none is missed.
+            if let Some(mhz) = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
+                crate::FRAME.store((900_000_000 / u64::from(mhz.clamp(50_000, 240_000))).max(3_500), std::sync::atomic::Ordering::Relaxed);
+            }
             // We keep hidden until we've painted something. See https://github.com/emilk/egui/pull/2279
             window.set_visible(true);
         }

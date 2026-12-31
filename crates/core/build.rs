@@ -5,6 +5,10 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let src = root.join("vendor/assimp");
     println!("cargo:rerun-if-changed=cpp/shim.cpp");
+    println!("cargo:rerun-if-changed={}", src.join("code").display());
+    println!("cargo:rerun-if-changed={}", src.join("include").display());
+    let mesh = root.join("vendor/meshoptimizer");
+    println!("cargo:rerun-if-changed={}", mesh.display());
     println!("cargo:rerun-if-env-changed=SHYBKA_ASSIMP_BUILD");
     let target = std::env::var("TARGET").unwrap();
     let msvc = target.contains("msvc");
@@ -20,7 +24,8 @@ fn main() {
         if target.contains("android") {
             let ndk = PathBuf::from(std::env::var("ANDROID_NDK_ROOT").expect("Вкажіть теку NDK у ANDROID_NDK_ROOT"));
             c.define("CMAKE_TOOLCHAIN_FILE", ndk.join("build/cmake/android.toolchain.cmake"));
-            c.define("ANDROID_ABI", "arm64-v8a").define("ANDROID_PLATFORM", "android-26").define("ANDROID_STL", "c++_static");
+            let abi = match target.split('-').next().unwrap() { "armv7" => "armeabi-v7a", "x86_64" => "x86_64", _ => "arm64-v8a" };
+            c.define("ANDROID_ABI", abi).define("ANDROID_PLATFORM", "android-26").define("ANDROID_STL", "c++_static");
             c.no_default_flags(true);
         }
         if target.contains("windows-gnu") {
@@ -35,6 +40,9 @@ fn main() {
     // Стандартна бібліотека C++ входить у саму програму, окремого файлу в APK немає.
     let android = target.contains("android");
     if android { cc.cpp_link_stdlib(None); }
+    // Розпакування meshopt у glTF: лише три потрібні файли з meshoptimizer.
+    cc.define("NDEBUG", None).include(&mesh);
+    for f in ["vertexcodec.cpp", "indexcodec.cpp", "vertexfilter.cpp", "allocator.cpp"] { cc.file(mesh.join(f)); }
     cc.compile("shybkashim");
     // Статичні бібліотеки: сама Assimp і все, що вона зібрала з собою.
     let mut libs = vec![];

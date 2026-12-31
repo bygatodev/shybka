@@ -100,8 +100,10 @@ impl App {
     }
     /// Список над меню слайсера. Рядок: кольоровий квадрат або номер, текст, праворуч позначка.
     fn popup(&self, ctx: &egui::Context, bar: Rect, add: impl FnOnce(&mut egui::Ui)) -> Rect {
-        let room = (bar.top() - 90.0).max(80.0);
-        egui::Area::new("slicer_menu".into()).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(bar.center().x, bar.top() - 8.0)).show(ctx, |ui| self.card().inner_margin(Margin::same(6)).show(ui, |ui| {
+        // Над розрізом чи підказкою лінійки, якщо вони тут стоять.
+        let top = self.at.low.iter().filter(|r| r.right() > bar.center().x - 110.0).map(|r| r.top()).fold(bar.top(), f32::min);
+        let room = (top - 90.0).max(80.0);
+        egui::Area::new("slicer_menu".into()).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(bar.center().x, top - 8.0)).show(ctx, |ui| self.card().inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             // Вікно пам'ятає висоту попереднього меню: без найменшої висоти довший список обрізався б.
             egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, add);

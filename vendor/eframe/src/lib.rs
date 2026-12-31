@@ -162,6 +162,13 @@ pub use {egui_glow, glow};
 #[cfg(feature = "wgpu")]
 pub use {egui_wgpu, wgpu};
 
+/// Shybka: the shortest time between frames in microseconds. Set from the monitor once the window is ready.
+pub static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(15_000);
+/// Shybka: the mouse only passes over the window, so 60 frames a second are enough.
+pub static HOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Shybka: where to put the window before it is first shown: x, y in pixels and 1 to maximize it there.
+pub static PLACE: std::sync::Mutex<Option<[i32; 3]>> = std::sync::Mutex::new(None);
+
 mod epi;
 
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:

@@ -1,10 +1,14 @@
 [package]
 name = "shybka-core"
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 authors = ["gato"]
 license = "Apache-2.0"
 description = "Читання 3D-форматів і аналіз сіток для Shybka"
+
+[features]
+# CAD на телефоні: лише для «Шибки КАД». На комп'ютері CAD є завжди.
+cad = []
 
 [dependencies]
 glam = "0.30"
@@ -13,7 +17,9 @@ memchr = "2"
 fast-float2 = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+# Нові файли Blender стиснуті zstd.
+ruzstd = "0.9"
+gltf = { version = "1.4", default-features = false, features = ["names", "utils", "extensions", "KHR_texture_transform"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
 # Бібліотека CAD-форматів підвантажується за потреби.

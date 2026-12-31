@@ -12,8 +12,10 @@
   <mime-type type="model/iges"><comment>IGES model</comment><glob pattern="*.iges"/><glob pattern="*.igs"/></mime-type>
   <mime-type type="application/x-extension-fcstd"><comment>FreeCAD document</comment><glob pattern="*.fcstd"/><glob pattern="*.FCStd"/></mime-type>
   <mime-type type="model/x-3dm"><comment>Rhino model</comment><glob pattern="*.3dm"/></mime-type>
-  <mime-type type="model/x-f3d"><comment>Fusion model</comment><glob pattern="*.f3d"/></mime-type>
+  <mime-type type="model/x-f3d"><comment>Fusion model</comment><glob pattern="*.f3d"/><glob pattern="*.f3z"/></mime-type>
   <mime-type type="model/x-sldprt"><comment>SolidWorks part</comment><glob pattern="*.sldprt"/><glob pattern="*.SLDPRT"/></mime-type>
+  <mime-type type="model/x-sldasm"><comment>SolidWorks assembly</comment><glob pattern="*.sldasm"/><glob pattern="*.SLDASM"/></mime-type>
+  <mime-type type="model/x-parasolid"><comment>Parasolid model</comment><glob pattern="*.x_t"/><glob pattern="*.X_T"/><glob pattern="*.xmt_txt"/></mime-type>
   <mime-type type="model/x-ipt"><comment>Inventor part</comment><glob pattern="*.ipt"/></mime-type>
   <mime-type type="model/x-catpart"><comment>CATIA part</comment><glob pattern="*.CATPart"/><glob pattern="*.catpart"/></mime-type>
   <mime-type type="model/x-acis"><comment>ACIS model</comment><glob pattern="*.sat"/><glob pattern="*.sab"/></mime-type>

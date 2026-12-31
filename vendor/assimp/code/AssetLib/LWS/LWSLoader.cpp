@@ -259,7 +259,8 @@ void LWSImporter::ReadEnvelope_Old(std::list<LWS::Element>::const_iterator &it,c
         LWS::NodeDesc &nodes, unsigned int) {
     if (++it == endIt) {
         ASSIMP_LOG_ERROR("LWS: Encountered unexpected end of file while parsing object motion");
-        return;
+        --it; // Shybka: the caller steps forward once more, past the end the list starts over
+            return;
     }
 
     const unsigned int num = strtoul10((*it).tokens[0].c_str());
@@ -272,6 +273,7 @@ void LWSImporter::ReadEnvelope_Old(std::list<LWS::Element>::const_iterator &it,c
 
         if (++it == endIt) {
             ASSIMP_LOG_ERROR("LWS: Encountered unexpected end of file while parsing object motion");
+            --it; // Shybka: the caller steps forward once more, past the end the list starts over
             return;
         }
 
@@ -279,7 +281,8 @@ void LWSImporter::ReadEnvelope_Old(std::list<LWS::Element>::const_iterator &it,c
         for (unsigned int n = 0; n < sub_num; ++n) {
             if (++it == endIt) {
                 ASSIMP_LOG_ERROR("LWS: Encountered unexpected end of file while parsing object motion");
-                return;
+                --it; // Shybka: the caller steps forward once more, past the end the list starts over
+            return;
             }
 
             // parse value and time, skip the rest for the moment.

@@ -16,6 +16,9 @@ static LIB: OnceLock<Option<Library>> = OnceLock::new();
 
 fn library() -> Option<&'static Library> {
     LIB.get_or_init(|| {
+        // Android сам знає теку бібліотек APK, тож досить назви.
+        // SAFETY: власна бібліотека з того самого підписаного APK.
+        if cfg!(target_os = "android") { return unsafe { Library::new("libshybka_cad.so") }.ok(); }
         let dir = DIR.get().cloned().or_else(|| Some(std::env::current_exe().ok()?.parent()?.to_path_buf()))?;
         let name = libloading::library_filename("shybka_cad");
         // Друга тека - для прикладів cargo. На Mac бібліотеки програми лежать у Contents/Frameworks.
@@ -38,7 +41,7 @@ unsafe extern "C" fn part(ctx: *mut c_void, name: *const u8, nl: usize, color: u
 unsafe extern "C" fn fail(ctx: *mut c_void, s: *const u8, n: usize) { (*(ctx as *mut Out)).err = String::from_utf8_lossy(&list(s, n)).into_owned(); }
 
 pub fn load(data: &[u8], ext: &str, stem: &str) -> Result<Loaded, String> {
-    if cfg!(any(target_os = "android", target_os = "ios")) { return Err("CAD-файли відкриватиме окрема програма «Шибка КАД»".into()); }
+    if cfg!(any(target_os = "android", target_os = "ios")) && !cfg!(feature = "cad") { return Err(if cfg!(target_os = "ios") { "CAD-файли на iPhone та iPad поки не читаються" } else { "CAD-файли відкриває окрема програма «Шибка КАД»" }.into()); }
     let lib = library().ok_or("Для CAD-форматів потрібна бібліотека shybka_cad поруч із програмою")?;
     let mut out = Out::default();
     // SAFETY: підпис функції перевірено під час збірки самої бібліотеки (`const _: Entry`).

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Збирає Шибку для Linux x86_64: пакунок .deb і AppImage. Працює з glibc 2.31 і новішою (Ubuntu 20.04, Debian 11, Fedora 32).
+# Збирає Шибку для Linux (Intel/AMD, а з CPU=aarch64 - ARM: Raspberry Pi, ноутбуки на Snapdragon): пакунок .deb і AppImage. Працює з glibc 2.31 і новішою (Ubuntu 20.04, Debian 11, Fedora 32).
 # Потрібні: Rust, CMake, Ninja, dpkg-deb, `pip install ziglang cargo-zigbuild`; APPIMAGETOOL - шлях до appimagetool (без нього буде лише .deb).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CMAKE_GENERATOR=Ninja
+CPU="${CPU:-x86_64}"; case "$CPU" in x86_64) DEB=amd64;; aarch64) DEB=arm64;; *) echo "Невідомий процесор: $CPU"; exit 1;; esac
 # Окремо, бо разом у них інші можливості спільних бібліотек. CAD потребує до 8 ГБ пам'яті й перший раз збирається близько години.
-T="${CARGO_TARGET_DIR:-target}"; B="$T/x86_64-unknown-linux-gnu/dist"
+T="${CARGO_TARGET_DIR:-target}"; B="$T/$CPU-unknown-linux-gnu/dist"
 # CAD=/шлях/libshybka_cad.so бере готову бібліотеку (лежить у попередньому .deb: usr/lib/shybka), якщо crates/cad не змінювався.
 if [ -n "${CAD:-}" ]; then mkdir -p "$B"; [ "$CAD" -ef "$B/libshybka_cad.so" ] || cp "$CAD" "$B/libshybka_cad.so"; PARTS="shybka"; else PARTS="shybka-cad shybka"; fi
-for p in $PARTS; do cargo zigbuild --locked --profile dist --target x86_64-unknown-linux-gnu.2.31 -p $p; done
-O="$T/linux"
+for p in $PARTS; do cargo zigbuild --locked --profile dist --target "$CPU-unknown-linux-gnu.2.31" -p $p; done
+O="$T/linux-$CPU"
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 rm -rf "$O"; R="$O/root"
 install -Dm755 "$B/shybka" "$R/usr/lib/shybka/shybka"
@@ -28,7 +29,7 @@ D="$O/deb"; cp -a "$R" "$D"; mkdir -p "$D/DEBIAN"
 cat > "$D/DEBIAN/control" <<C
 Package: shybka
 Version: $VER
-Architecture: amd64
+Architecture: $DEB
 Maintainer: gato <noreply@github.com>
 Section: graphics
 Priority: optional
@@ -40,12 +41,12 @@ Description: Fast 3D model viewer
  Opens STL, 3MF, OBJ, STEP, IGES, FBX and dozens of other formats.
  Section cuts, ruler, slicer filaments and plates, export and thumbnails.
 C
-dpkg-deb --root-owner-group -Zxz -b "$D" "$O/shybka_${VER}_amd64.deb" >/dev/null
+dpkg-deb --root-owner-group -Zxz -b "$D" "$O/shybka_${VER}_$DEB.deb" >/dev/null
 # --- AppImage
 if [ -n "${APPIMAGETOOL:-}" ]; then
   A="$O/AppDir"; cp -a "$R" "$A"
   cp "$R/usr/share/applications/shybka.desktop" "$A/"; cp assets/logo.svg "$A/shybka.svg"; ln -s shybka.svg "$A/.DirIcon"
   printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/lib/shybka/shybka" "$@"\n' > "$A/AppRun"; chmod 755 "$A/AppRun"
-  ARCH=x86_64 "$APPIMAGETOOL" ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} --no-appstream "$A" "$O/Shybka-$VER-x86_64.AppImage"
+  ARCH=$CPU "$APPIMAGETOOL" ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} --no-appstream "$A" "$O/Shybka-$VER-$CPU.AppImage"
 fi
 ls -la "$O"/*.deb "$O"/*.AppImage 2>/dev/null

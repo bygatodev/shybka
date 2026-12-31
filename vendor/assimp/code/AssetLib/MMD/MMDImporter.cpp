@@ -133,6 +133,21 @@ void MMDImporter::CreateDataFromImport(const pmx::PmxModel *pModel,
     if (pModel == nullptr) {
         return;
     }
+    // Shybka: check every number that is used as an index below
+    int64_t used = 0;
+    for (int i = 0; i < pModel->material_count; i++) {
+        const pmx::PmxMaterial &m = pModel->materials[i];
+        used += m.index_count;
+        if (m.index_count < 0 || used > pModel->index_count) throw DeadlyImportError("MMD: the file is damaged");
+    }
+    for (int i = 0; i < pModel->index_count; i++) {
+        if (pModel->indices[i] < 0 || pModel->indices[i] >= pModel->vertex_count) throw DeadlyImportError("MMD: the file is damaged");
+    }
+    for (int i = 0; i < pModel->bone_count; i++) {
+        int p = i, steps = 0;
+        while (p >= 0 && p < pModel->bone_count && ++steps <= 1000) p = pModel->bones[p].parent_index;
+        if (p >= 0) throw DeadlyImportError("MMD: the file is damaged");
+    }
 
     aiNode *pNode = new aiNode;
     if (!pModel->model_name.empty()) {
@@ -337,7 +352,7 @@ aiMaterial *MMDImporter::CreateMaterial(const pmx::PmxMaterial *pMat,
     float shininess = pMat->specularlity;
     mat->AddProperty(&shininess, 1, AI_MATKEY_SHININESS_STRENGTH);
 
-    if (pMat->diffuse_texture_index >= 0) {
+    if (pMat->diffuse_texture_index >= 0 && pMat->diffuse_texture_index < pModel->texture_count) {
         aiString texture_path(pModel->textures[pMat->diffuse_texture_index]);
         mat->AddProperty(&texture_path, AI_MATKEY_TEXTURE(aiTextureType_DIFFUSE, 0));
     }

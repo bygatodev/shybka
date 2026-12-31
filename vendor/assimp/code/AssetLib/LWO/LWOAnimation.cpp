@@ -520,6 +520,8 @@ void AnimResolver::GetKeys(std::vector<aiVectorKey> &out,
         }
         double lasttime = fill.mTime;
         out.push_back(fill);
+        // Shybka: every step passes at least one key, more steps mean broken key times
+        if (out.size() > envl_x->keys.size() + envl_y->keys.size() + envl_z->keys.size() + 3) break;
 
         if (lasttime >= (*cur_x).time) {
             if (cur_x != envl_x->keys.end() - 1)

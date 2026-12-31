@@ -515,6 +515,8 @@ void MD5Importer::LoadMD5MeshFile() {
                 MD5::ConvertQuaternion(boneSrc.mRotationQuat, boneSrc.mRotationQuatConverted);
             }
 
+            // Shybka: count what is written instead of moving the owned pointers, an exception would free them in the middle
+            std::vector<unsigned int> written(mesh->mNumBones, 0);
             pv = mesh->mVertices;
             for (MD5::VertexArray::const_iterator iter = meshSrc.mVertices.begin(); iter != meshSrc.mVertices.end(); ++iter, ++pv) {
                 // compute the final vertex position from all single weights
@@ -547,6 +549,7 @@ void MD5Importer::LoadMD5MeshFile() {
                     const ai_real fNewWeight = weightDesc.mWeight / fSum;
 
                     // transform the local position into worldspace
+                    if (weightDesc.mBone >= meshParser.mJoints.size()) throw DeadlyImportError("MD5MESH: Invalid bone index");
                     MD5::BoneDesc &boneSrc = meshParser.mJoints[weightDesc.mBone];
                     const aiVector3D v = boneSrc.mRotationQuatConverted.Rotate(weightDesc.vOffsetPosition);
 
@@ -554,14 +557,13 @@ void MD5Importer::LoadMD5MeshFile() {
                     // (some MD5s seem to depend on the invalid weight values ...)
                     *pv += ((boneSrc.mPositionXYZ + v) * (ai_real)weightDesc.mWeight);
 
-                    aiBone *bone = mesh->mBones[boneSrc.mMap];
-                    *bone->mWeights++ = aiVertexWeight((unsigned int)(pv - mesh->mVertices), fNewWeight);
+                    if (boneSrc.mMap >= mesh->mNumBones || written[boneSrc.mMap] >= mesh->mBones[boneSrc.mMap]->mNumWeights) continue;
+                    mesh->mBones[boneSrc.mMap]->mWeights[written[boneSrc.mMap]++] = aiVertexWeight((unsigned int)(pv - mesh->mVertices), fNewWeight);
                 }
             }
 
-            // undo our nice offset tricks ...
             for (unsigned int p = 0; p < mesh->mNumBones; ++p) {
-                mesh->mBones[p]->mWeights -= mesh->mBones[p]->mNumWeights;
+                mesh->mBones[p]->mNumWeights = written[p];
             }
         }
 

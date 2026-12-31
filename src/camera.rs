@@ -114,12 +114,52 @@ impl Camera {
 }
 pub const HOME: (f32, f32) = (-0.9, 0.72);
 
+/// Видима частина відрізка на екрані `size`, у пікселях від його середини, y вниз. `None` - увесь поза екраном.
+/// Кінець позаду ока або далеко збоку дав би координати в мільярди пікселів, а пунктир такої довжини забрав би всю пам'ять.
+pub fn visible(m: &glam::DMat4, a: glam::DVec3, b: glam::DVec3, size: [f32; 2]) -> Option<[[f32; 2]; 2]> {
+    let (mut a, mut b) = (*m * a.extend(1.0), *m * b.extend(1.0));
+    let near = a.w.max(b.w) * 1e-3;
+    if near <= 0.0 || !(a.is_finite() && b.is_finite()) { return None; }
+    if a.w < near { a = a.lerp(b, (near - a.w) / (b.w - a.w)); } else if b.w < near { b = b.lerp(a, (near - b.w) / (a.w - b.w)); }
+    let half = size.map(|s| s as f64 * 0.5);
+    let p = |v: glam::DVec4| [v.x / v.w * half[0], -v.y / v.w * half[1]];
+    let (p, q) = (p(a), p(b));
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for k in 0..2 {
+        let (d, edge) = (q[k] - p[k], half[k] + 64.0);
+        if d == 0.0 { if p[k].abs() > edge { return None; } continue; }
+        let (u, v) = ((-edge - p[k]) / d, (edge - p[k]) / d);
+        (from, to) = (from.max(u.min(v)), to.min(u.max(v)));
+    }
+    (from <= to).then(|| [from, to].map(|t| [0, 1].map(|k| (p[k] + (q[k] - p[k]) * t) as f32)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn spot(c: &Camera, p: Vec3) -> (f32, f32) { let q = c.proj(1.0, 10.0) * c.view() * p.extend(1.0); (q.x / q.w * 500.0, q.y / q.w * 500.0) }
     fn near(a: (f32, f32), b: (f32, f32), e: f32) { assert!((a.0 - b.0).abs() < e && (a.1 - b.1).abs() < e, "{a:?} {b:?}"); }
 
+    #[test]
+    fn long_lines_are_cut_to_the_screen() {
+        for ortho in [false, true] {
+            let c = Camera { ortho, dist: 50.0, ..Camera::new() };
+            let m = (c.proj(1.5, 100.0) * c.view()).as_dmat4();
+            let see = |a: Vec3, b: Vec3| visible(&m, a.as_dvec3(), b.as_dvec3(), [900.0, 600.0]);
+            // Вісь крізь ціль: один кінець далеко позаду ока.
+            for far in [51.0, 1e3, 1e7] { for side in [0.0, 0.3] {
+                let d = c.back() + c.right() * side;
+                let l = see(c.target - d * far, c.target + d * far).unwrap();
+                assert!(l.iter().all(|p| p[0].abs() < 515.0 && p[1].abs() < 365.0), "{l:?}");
+            } }
+            // Короткий відрізок у кадрі не міняється, а повз екран не малюється.
+            let (a, b) = (c.target, c.target + c.right() * 3.0);
+            let (l, s) = (see(a, b).unwrap(), c.at(b, 600.0).unwrap());
+            assert!(l[0][0].abs() < 0.01 && (l[1][0] - s.0).abs() < 0.05 && (l[1][1] + s.1).abs() < 0.05);
+            assert!(see(a + c.right() * 900.0, b + c.right() * 900.0).is_none());
+            if !ortho { assert!(see(c.eye() + c.back(), c.eye() + c.back() * 9.0).is_none()); }
+        }
+    }
     #[test]
     fn pivot_stays_on_screen() {
         for ortho in [false, true] {

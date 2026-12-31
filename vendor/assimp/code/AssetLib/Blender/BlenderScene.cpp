@@ -74,7 +74,8 @@ void Structure ::Convert<Object>(
     ReadFieldPtr<ErrorPolicy_Warn>(dest.proxy, "*proxy", db);
     ReadFieldPtr<ErrorPolicy_Warn>(dest.proxy_from, "*proxy_from", db);
     ReadFieldPtr<ErrorPolicy_Warn>(dest.proxy_group, "*proxy_group", db);
-    ReadFieldPtr<ErrorPolicy_Warn>(dest.dup_group, "*dup_group", db);
+    // Shybka: dup_group is not used, and since Blender 2.80 it points to a Collection, not a Group:
+    // the object cached under the wrong type crashed ParseSubCollection
     ReadFieldPtr<ErrorPolicy_Fail>(dest.data, "*data", db);
     ReadField<ErrorPolicy_Igno>(dest.modifiers, "modifiers", db);
 

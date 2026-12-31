@@ -5,6 +5,7 @@
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.png" width="380" alt="Download: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.png" width="380" alt="Download: Linux AppImage"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.png" width="380" alt="Download: Mac Apple silicon"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.png" width="380" alt="Download: Mac Intel"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.png" width="380" alt="Download: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.png" width="380" alt="Download: iPhone, iPad"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.png" width="380" alt="Download: Android, CAD"></a></p>
 <p align="center"><a href="#install">How to install</a> · <a href="https://github.com/bygatodev/shybka/releases">What's new and all versions</a></p>
 
 ![Shybka with a model open](docs/main.png)
@@ -23,7 +24,7 @@ The interface is in English and Ukrainian. It follows the system language and ca
 
 ## What it does
 
-- Opens 67 file types, from STL, 3MF and OBJ to STEP, IGES and FBX
+- Opens 72 file types, from STL, 3MF and OBJ to STEP, IGES and FBX
 - Shows model previews instead of file icons in Windows Explorer and Linux file managers
 - Understands Bambu Studio, OrcaSlicer and PrusaSlicer projects, see [below](#slicer-projects)
 - Keeps recent files with previews on the start screen
@@ -61,9 +62,11 @@ All files are in the [latest release](https://github.com/bygatodev/shybka/releas
 | Windows 10, 11 | [Shybka-setup.exe](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-setup.exe) | Run it. Administrator rights are not needed |
 | Ubuntu, Debian, Mint | [shybka_amd64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb) | `sudo apt install ./shybka_amd64.deb` |
 | Other Linux | [Shybka-x86_64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage) | `chmod +x`, then open |
+| Linux on ARM (Raspberry Pi and others, 64-bit) | [shybka_arm64.deb](https://github.com/bygatodev/shybka/releases/latest/download/shybka_arm64.deb) or [Shybka-aarch64.AppImage](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-aarch64.AppImage) | The same as above |
 | Mac, Apple silicon (M1 and newer) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Drag Shybka to Applications, then see below |
 | Mac, Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | The same |
-| Android 8 and newer, 64-bit | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Open the file and allow the installation |
+| Android 8 and newer | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Open the file and allow the installation |
+| Android, CAD formats | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | A separate app, Shybka CAD, about 195 MB. Installs next to the regular one |
 | iPhone, iPad (iOS 14 and newer) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Install with AltStore, SideStore or Sideloadly, see below |
 
 The program is not signed with paid certificates yet, so each system is careful in its own way:
@@ -74,7 +77,7 @@ The program is not signed with paid certificates yet, so each system is careful 
 
 If you would rather not trust a ready-made file, build it from source as described below.
 
-What differs between systems: CAD formats work on Windows, Linux and Mac, but not on phones and tablets. Automatic updates and Explorer repair are for Windows only.
+What differs between systems: CAD formats work on Windows, Linux and Mac. On Android a separate app, Shybka CAD, reads them; iPhone and iPad do not have them yet. Automatic updates and Explorer repair are for Windows only.
 
 ## Updates and privacy
 
@@ -83,7 +86,7 @@ On Windows, once a day the program asks GitHub whether there is a new version. T
 ## Formats
 
 - **3D printing and meshes:** STL, 3MF (including Bambu Studio, OrcaSlicer and PrusaSlicer projects), OBJ, PLY, OFF, AMF, GLB, glTF
-- **CAD:** STEP, IGES, FreeCAD, Rhino 3DM, Fusion 360 F3D, SolidWorks SLDPRT, Inventor IPT, CATIA CATPart, NX PRT, Solid Edge, Alibre, ACIS SAT, eDrawings, Creo View, OpenUSD
+- **CAD:** STEP, IGES, FreeCAD, Rhino 3DM, Fusion 360 F3D/F3Z, SolidWorks SLDPRT/SLDASM, Inventor IPT, CATIA CATPart, NX PRT, Solid Edge, Alibre, ACIS SAT, eDrawings, Creo View, Parasolid X_T, IronCAD ICS, OpenUSD
 - **3D graphics:** FBX, DAE, 3DS, Blender, LightWave, X, X3D, VRML, IFC, DXF and more
 
 The full list is in `crates/core/src/formats.rs`.
@@ -108,6 +111,8 @@ Not supported: SolidWorks, Inventor and NX assemblies whose parts are in separat
 | Save as / copy a snapshot | Ctrl+S / Ctrl+C |
 | Model colours or all grey | C |
 | Open / reload file / full screen | O / F5 / F11 |
+| Larger or smaller buttons and text / normal size | Ctrl+plus, Ctrl+minus / Ctrl+0 |
+| This list inside the program | F1 |
 
 If you are used to moving the model with the left button, choose **Mouse: Swapped** in settings. On a Mac use Cmd instead of Ctrl.
 
@@ -152,7 +157,7 @@ Without a Mac, the `Apple` workflow in GitHub Actions builds both Apple versions
 | `crates/setup` | Installer window |
 | `installer` | Installer package |
 | `linux`, `mac`, `android`, `ios`, `apple` | Packages for the other systems. Phones use the same `src` with the touch interface from `phone.rs` |
-| `vendor` | Assimp, and eframe changed to support older OpenGL |
+| `vendor` | Assimp, and eframe changed to support older OpenGL and use less processor time (`CHANGES.md`) |
 
 All interface text lives in `src/lang.rs`; a test checks that nothing is left untranslated. After changing the list of formats, run `cargo run -p shybka-core --example registry > installer/formats.nsh`.
 

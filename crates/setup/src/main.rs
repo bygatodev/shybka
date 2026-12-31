@@ -98,6 +98,22 @@ fn wait_for(pid: u32) {
     let _ = pid;
 }
 
+/// Перше завантаження бібліотеки CAD довге: захист Windows перевіряє чверть гігабайта. Хай почне, поки людина дивиться на «Готово».
+/// Бібліотека не завантажується в цю програму, тож вікно не чекає: лише просимо Windows відобразити файл як програмний.
+fn warm(dir: &Path) {
+    #[cfg(windows)]
+    if let Ok(f) = std::fs::File::open(dir.join("shybka_cad.dll")) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileMappingW(file: *mut std::ffi::c_void, sec: *const u8, protect: u32, hi: u32, lo: u32, name: *const u16) -> isize;
+            fn CloseHandle(h: isize) -> i32;
+        }
+        // PAGE_READONLY | SEC_IMAGE
+        unsafe { let h = CreateFileMappingW(std::os::windows::io::AsRawHandle::as_raw_handle(&f), std::ptr::null(), 0x0100_0002, 0, 0, std::ptr::null()); if h != 0 { CloseHandle(h); } }
+    }
+    let _ = dir;
+}
+
 fn install(dir: &Path, args: &[String]) -> Result<(), String> {
     let exe = dir.join("shybka.exe");
     // Запущену програму Windows не дає відкрити на запис.
@@ -124,7 +140,7 @@ fn install(dir: &Path, args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp);
     match res {
         Ok(s) if s.success() && (exe.is_file() || !cfg!(windows)) => Ok(()),
-        Ok(_) => Err(tr("Не вдалося записати файли. Перевірте вільне місце (потрібно 210 МБ) і доступ до теки.").into()),
+        Ok(_) => Err(tr("Не вдалося записати файли. Перевірте вільне місце (потрібно 300 МБ) і доступ до теки.").into()),
         Err(e) => Err(tf("Не вдалося запустити встановлення: {}", &[&e])),
     }
 }
@@ -219,7 +235,7 @@ impl Setup {
         let args = vec![format!("/LANG={}", if lang::english() { "en" } else { "uk" }), f("OPEN", self.open), f("MENU", self.menu), f("THUMB", self.thumb), f("DESK", self.desk)];
         let (dir, ctx) = (self.dir.clone(), ctx.clone());
         let pid = self.auto.as_ref().map_or(0, |a| a.pid);
-        std::thread::spawn(move || { wait_for(pid); let _ = tx.send(install(&dir, &args)); ctx.request_repaint(); });
+        std::thread::spawn(move || { wait_for(pid); let r = install(&dir, &args); let ok = r.is_ok(); let _ = tx.send(r); ctx.request_repaint(); if ok { warm(&dir); } });
         self.step = Step::Work(Instant::now(), rx);
     }
     fn run(&self, what: &str) {
@@ -331,7 +347,7 @@ impl eframe::App for Setup {
                         self.picked = Some(rx);
                     }
                     if self.picked.as_ref().is_some_and(|r| matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))) { self.picked = None; }
-                    p.text(at(foot + 20.0), Align2::LEFT_CENTER, tr("Займе 210 МБ"), font(12.5), DIM);
+                    p.text(at(foot + 20.0), Align2::LEFT_CENTER, tr("Займе 300 МБ"), font(12.5), DIM);
                     if Self::button(ui, Rect::from_min_size(pos2(x + w - 160.0, full.top() + foot), vec2(160.0, 40.0)), if self.update { tr("Оновити") } else { tr("Встановити") }, true) || enter { next = Some(0); }
                 }
                 Step::Work(t0, _) => {

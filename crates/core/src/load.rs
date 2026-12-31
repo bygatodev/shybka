@@ -2,13 +2,14 @@
 use crate::formats::Reader;
 use glam::{Affine3A, Mat4, Vec2, Vec3};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const DEFAULT_COLOR: [u8; 3] = [184, 184, 182];
-const MAX_TRIS: usize = 150_000_000;
+pub(crate) const MAX_TRIS: usize = if cfg!(target_pointer_width = "32") { 20_000_000 } else { 150_000_000 };
 
 /// Колір для показу. Чорне лишається чорним, лише найтемніше трохи підняте, щоб було куди лягти тіні.
 /// Форму темних деталей показують полиск і світлі ребра. На файл це не впливає.
@@ -62,6 +63,8 @@ pub struct Texture { pub w: u32, pub h: u32, pub px: Vec<u8> }
 impl Texture {
     pub fn decode(b: &[u8]) -> Option<Arc<Texture>> {
         let mut rd = image::ImageReader::new(Cursor::new(b)).with_guessed_format().ok()?;
+        // TGA не має ознаки на початку файлу, тож сам не впізнається.
+        if rd.format().is_none() { rd.set_format(image::ImageFormat::Tga); }
         let mut lim = image::Limits::default();
         lim.max_alloc = Some(1 << 30);
         rd.limits(lim);
@@ -143,8 +146,24 @@ pub fn ext(p: &Path) -> String {
 pub struct Loaded { pub parts: Vec<Part>, pub skipped: usize, pub print: Print }
 
 pub fn load(path: &Path) -> Res<Loaded> {
-    let data = std::fs::read(path).map_err(|e| format!("Не вдалося прочитати файл: {e}"))?;
+    let fail = |e| format!("Не вдалося прочитати файл: {e}");
+    // 32-бітний телефон: брак пам'яті закрив би програму без пояснень.
+    if cfg!(target_pointer_width = "32") && std::fs::metadata(path).map_err(fail)?.len() > 256 << 20 { return err("Модель завелика для цього пристрою"); }
+    let data = std::fs::read(path).map_err(fail)?;
     load_bytes(&data, path, true)
+}
+
+/// Відповіді бібліотек-читачів написані для програмістів: найчастіші замінюємо людськими.
+fn human(e: String) -> String {
+    let Some(m) = e.strip_prefix("Не вдалося розібрати файл:") else { return e };
+    if std::env::var_os("SHYBKA_DEBUG").is_some() { eprintln!("{m}"); }
+    let has = |w: &[&str]| w.iter().any(|w| m.contains(w));
+    if has(&["old format version"]) { "Це FBX старого зразка (до 2011 року). Збережіть модель у новішому FBX або в OBJ" }
+    else if has(&["file schema: IFC4"]) { "Це IFC4, а читається поки лише IFC2x3. Збережіть файл як IFC2x3" }
+    else if has(&["contains no 3d data", "No meshes remaining", "No meshes loaded"]) { "У файлі лише лінії або плоске креслення, поверхонь немає" }
+    else if has(&["from an MDL sequence file"]) { "У цьому MDL лише анімація, сама модель лежить в іншому файлі" }
+    else if m.trim().is_empty() || has(&["not the expected format", "not a CFB file", "ZIP end record", "agic", "invalid 3DM header", "Chunk is too large", "Header mismatch", "FORM chunk", "TOK_KEY", "offset is out of range", "Bad chunk", "stream limit", "read limit", "unexpected end of input", "gzip", "malformed XML", "XML parse error", "behind the file", "too small", "FOOTER", "Invalid ", "ndex out of range", "Not enough data", "outside of the file"]) { "Файл пошкоджений, завантажений не повністю або насправді має інший формат" }
+    else { return e }.into()
 }
 
 /// `on_disk` = false, коли є лише вміст без сусідніх файлів (так читає Провідник).
@@ -153,22 +172,35 @@ pub fn load_bytes(data: &[u8], path: &Path, on_disk: bool) -> Res<Loaded> {
     let e = ext(path);
     let (mut skipped, mut print) = (0, Print::default());
     let via_assimp = || crate::assimp::load(data, on_disk.then_some(path), &e);
+    // Без місця на диску сусідніх файлів немає: прев'ю в Провіднику не має нічого шукати.
+    let near = if on_disk { path } else { Path::new("") };
     let mut parts = match crate::formats::reader(&e) {
         Some(Reader::Own) => match e.as_str() {
-            "stl" => stl(data, &stem)?,
-            "obj" => obj(data, path, &stem)?,
+            "stl" => stl(&plain(data, b"solid"), &stem)?,
+            "obj" => obj(&joined(&plain(data, b"")), near, &stem)?,
             "ply" => ply(data, &stem)?,
-            "off" => off(data, &stem)?,
+            "off" => off(&plain(data, b""), &stem)?,
             "3mf" => { let (v, p) = threemf(data)?; print = p; v }
-            "amf" => amf(data)?,
+            "amf" => amf(&plain(data, b"<"))?,
             // Стиснений glTF (Draco) розпаковує Assimp.
             // Пошкоджений файл туди не даємо: Assimp вірить заявленим розмірам і забирає всю пам'ять.
             _ if !glb_whole(data) => return err("Файл завантажено не повністю або він пошкоджений"),
-            _ => gltf_file(data, path).or_else(|e| via_assimp().map_err(|_| e))?,
+            // Бібліотека glTF не перевіряє посилань усередині пошкодженого файлу й панікує.
+            _ => std::panic::catch_unwind(|| gltf_file(data, near)).unwrap_or_else(|_| err("Пошкоджені дані glTF")).or_else(|e| via_assimp().map_err(|_| e))?,
         },
-        Some(Reader::Cad) => { let l = crate::cad::load(data, &e, &stem)?; skipped = l.skipped; l.parts }
-        Some(Reader::Assimp) if e == "wrl" => crate::vrml::load(data)?,
-        Some(Reader::Assimp) => via_assimp()?,
+        Some(Reader::Cad) => { let l = crate::cad::load(data, &e, &stem).map_err(human)?; skipped = l.skipped; l.parts }
+        Some(Reader::Assimp) if e == "wrl" => crate::vrml::load(&plain(&unzipped(data)?, b"#VRML"))?,
+        // Blender від 3.0 стискає файли через zstd.
+        Some(Reader::Assimp) if e == "blend" => {
+            let d: Cow<[u8]> = if data.starts_with(ZSTD) { unpacked(data)?.into() } else { unzipped(data)? };
+            // Розпаковане читаємо з пам'яті: на диску лежить стиснене.
+            // Старий заголовок: «BLENDER-v300». З 5.0 інший: «BLENDER17-01v0502».
+            let digits = |r: std::ops::Range<usize>| d.get(r).and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()).unwrap_or(0);
+            let new = d.starts_with(b"BLENDER") && (digits(7..9) > 0 || digits(9..12) >= 305);
+            let l = if digits(7..9) > 0 && new { err("") } else { crate::assimp::load(&d, (on_disk && matches!(d, Cow::Borrowed(_))).then_some(path), &e).map_err(human) };
+            l.map_err(|e| if new { "Файли нових версій Blender (від 3.5) поки не читаються. Збережіть модель у GLB або OBJ".into() } else { e })?
+        }
+        Some(Reader::Assimp) => via_assimp().map_err(human)?,
         None => return err(format!("Формат «.{e}» не підтримується")),
     };
     parts.par_iter_mut().for_each(Part::sanitize);
@@ -227,6 +259,91 @@ fn split(b: &[u8], at: u8) -> Vec<&[u8]> {
         s = e;
     }
     out
+}
+
+/// Текст, як його чекають читачі: UTF-8 без позначки на початку, рядки закінчуються `\n`.
+/// `head` - з чого текст має починатися; інакше дані двійкові, і їх не чіпаємо.
+fn plain<'a>(b: &'a [u8], head: &[u8]) -> Cow<'a, [u8]> {
+    let wide = |word: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| word([c[0], c[1]])).collect::<Vec<_>>()).into_bytes();
+    let t: Cow<[u8]> = if b.starts_with(b"\xff\xfe") { wide(u16::from_le_bytes).into() } else if b.starts_with(b"\xfe\xff") { wide(u16::from_be_bytes).into() } else { b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b).into() };
+    if !t.trim_ascii_start().starts_with(head) { return b.into(); }
+    // Старі програми для Mac закінчували рядок самим `\r`.
+    if memchr::memchr(b'\n', &t).is_some() || memchr::memchr(b'\r', &t).is_none() || memchr::memchr(0, &t).is_some() { return t; }
+    t.iter().map(|c| if *c == b'\r' { b'\n' } else { *c }).collect::<Vec<u8>>().into()
+}
+/// Рядки, перенесені знаком `\` у кінці, знову разом.
+fn joined(b: &[u8]) -> Cow<'_, [u8]> {
+    let tail = |i: usize| match b.get(i + 1..) { Some([b'\n', ..]) => 2, Some([b'\r', b'\n', ..]) => 3, _ => 0 };
+    if !memchr::memchr_iter(b'\\', b).any(|i| tail(i) > 0) { return b.into(); }
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let n = if b[i] == b'\\' { tail(i) } else { 0 };
+        out.push(if n > 0 { b' ' } else { b[i] });
+        i += n.max(1);
+    }
+    out.into()
+}
+/// VRML часто зберігають стисненим, не міняючи розширення.
+fn unzipped(b: &[u8]) -> Res<Cow<'_, [u8]>> {
+    if !b.starts_with(b"\x1f\x8b") { return Ok(b.into()); }
+    let mut v = vec![];
+    flate2::read::GzDecoder::new(b).take(1 << 30).read_to_end(&mut v).map_err(|_| "Файл пошкоджений")?;
+    Ok(v.into())
+}
+
+/// Межа розпакованого вмісту архіву.
+const ROOM: u64 = if cfg!(target_pointer_width = "32") { 512 << 20 } else { 4 << 30 };
+const ZSTD: &[u8] = b"\x28\xb5\x2f\xfd";
+/// Zstd: кілька стиснених кадрів підряд, між ними й наприкінці можуть бути службові.
+fn unpacked(mut b: &[u8]) -> Res<Vec<u8>> {
+    const LIMIT: usize = if cfg!(target_pointer_width = "32") { 512 << 20 } else { 2 << 30 };
+    let broken = || "Файл пошкоджений".to_string();
+    let mut out: Vec<u8> = vec![];
+    while b.len() >= 8 {
+        if b[0] & 0xf0 == 0x50 && b[1..4] == [0x2a, 0x4d, 0x18] {
+            let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+            b = b.get(8 + n..).unwrap_or(&[]);
+            continue;
+        }
+        if !b.starts_with(ZSTD) { break; }
+        let room = (LIMIT - out.len()) as u64;
+        ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(|_| broken())?.take(room).read_to_end(&mut out).map_err(|_| broken())?;
+        if out.len() >= LIMIT { return err("Модель завелика для цього пристрою"); }
+    }
+    if out.is_empty() { return Err(broken()); }
+    Ok(out)
+}
+
+/// Ділить багатокутник на трикутники; `out` отримує номери кутів. Увігнуті ділить так, щоб нічого не вийшло за край.
+pub(crate) fn polygon(n: usize, at: impl Fn(usize) -> Vec3, mut out: impl FnMut([usize; 3])) {
+    let fan = |out: &mut dyn FnMut([usize; 3])| for k in 2..n { out([0, k - 1, k]); };
+    if !(4..=1024).contains(&n) { return fan(&mut out); }
+    let p: Vec<Vec3> = (0..n).map(at).collect();
+    let normal = (0..n).fold(Vec3::ZERO, |s, i| s + (p[i] - p[0]).cross(p[(i + 1) % n] - p[0])).normalize_or_zero();
+    let side = |a: usize, b: usize, c: usize| (p[b] - p[a]).cross(p[c] - p[a]).dot(normal);
+    // Дрібний недолік прямої лінії чи округлення - ще не увігнутість.
+    let bent = |a: usize, b: usize, c: usize| side(a, b, c) < -1e-4 * (p[b] - p[a]).length() * (p[c] - p[b]).length();
+    if normal == Vec3::ZERO || !normal.is_finite() || !(0..n).any(|i| bent(i, (i + 1) % n, (i + 2) % n)) { return fan(&mut out); }
+    // Відрізаємо по одному «вуху»: опуклому куту, всередині якого немає інших вершин.
+    let mut left: Vec<usize> = (0..n).collect();
+    while left.len() > 3 {
+        let m = left.len();
+        let at = |i: usize| (left[(i + m - 1) % m], left[i], left[(i + 1) % m]);
+        let ear = (0..m).find(|&i| {
+            let (a, b, c) = at(i);
+            side(a, b, c) > 0.0 && left.iter().all(|&q| p[q] == p[a] || p[q] == p[b] || p[q] == p[c] || side(a, b, q) < 0.0 || side(b, c, q) < 0.0 || side(c, a, q) < 0.0)
+        });
+        // Лишилися вироджені кути на прямій: прибираємо їх без шкоди для форми.
+        let i = ear.or_else(|| (0..m).find(|&i| { let (a, b, c) = at(i); side(a, b, c) >= 0.0 })).unwrap_or(0);
+        let (a, b, c) = at(i);
+        out([a, b, c]);
+        left.remove(i);
+    }
+    out([left[0], left[1], left[2]]);
+}
+/// Трикутники багатокутника, заданого номерами вершин.
+fn fill(poly: &[u32], pos: &[[f32; 3]], idx: &mut Vec<u32>) {
+    polygon(poly.len(), |k| pos.get(poly[k] as usize).copied().unwrap_or([f32::NAN; 3]).into(), |t| idx.extend(t.map(|k| poly[k])));
 }
 
 fn lines(b: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -301,8 +418,8 @@ fn stl_ascii(b: &[u8], stem: &str) -> Vec<Part> {
 #[derive(Clone)]
 struct Mat { color: Option<[u8; 3]>, tex: Option<Arc<Texture>> }
 
-fn mtl(path: &Path, mats: &mut Vec<Mat>, names: &mut HashMap<String, usize>) {
-    let Ok(b) = std::fs::read(path) else { return };
+fn mtl(model: &Path, path: &Path, mats: &mut Vec<Mat>, names: &mut HashMap<String, usize>) {
+    let Some(b) = path.to_str().and_then(|n| sibling(model, n)) else { return };
     let mut cur = None;
     let mut seen: HashMap<String, Option<Arc<Texture>>> = HashMap::new();
     for l in lines(&b) {
@@ -320,7 +437,7 @@ fn mtl(path: &Path, mats: &mut Vec<Mat>, names: &mut HashMap<String, usize>) {
                 // Перед назвою бувають параметри на кшталт «-s 1 1 1».
                 let full = t.rest();
                 let name = if full.starts_with('-') { full.rsplit(' ').next().unwrap_or("").to_string() } else { full };
-                mats[i].tex = seen.entry(name.clone()).or_insert_with(|| beside(path, &name).and_then(|b| Texture::decode(&b))).clone();
+                mats[i].tex = seen.entry(name.clone()).or_insert_with(|| beside(model, &name).and_then(|b| Texture::decode(&b))).clone();
             }
             _ => {}
         }
@@ -329,8 +446,28 @@ fn mtl(path: &Path, mats: &mut Vec<Mat>, names: &mut HashMap<String, usize>) {
 /// Файл текстури поруч із моделлю: за вказаним шляхом або просто за назвою.
 pub(crate) fn beside(model: &Path, name: &str) -> Option<Vec<u8>> {
     let name = name.replace('\\', "/");
-    let dir = model.parent()?;
-    std::fs::read(dir.join(&name)).or_else(|_| std::fs::read(dir.join(name.rsplit('/').next().unwrap_or("")))).ok()
+    sibling(model, &name).or_else(|| sibling(model, name.rsplit('/').next().unwrap_or("")))
+}
+/// Читає файл, на який посилається модель; шлях - відносно її теки.
+fn sibling(model: &Path, name: &str) -> Option<Vec<u8>> {
+    let p = model.parent()?.join(name);
+    if !allowed(model, &p) { return None; }
+    std::fs::read(p).ok()
+}
+/// Чи можна відкрити файл, указаний усередині моделі. Адресу іншого комп'ютера - ні: сама спроба з'єднатися
+/// передала б йому ім'я та відбиток пароля Windows. Пристрої на зразок /dev/zero не мають кінця.
+pub(crate) fn allowed(model: &Path, p: &Path) -> bool {
+    host(p).is_none_or(|h| host(model) == Some(h)) && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < ROOM)
+}
+/// Комп'ютер у мережевому шляху: `\\nas\models`, `//nas/models`, `\\?\UNC\nas\models`. `None` - шлях місцевий.
+fn host(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let r = s.strip_prefix(r"\\").or_else(|| s.strip_prefix(r"\??\").map(|_| &s[2..]))?;
+    let r = match r.strip_prefix(r"?\") {
+        Some(v) => match v.strip_prefix(r"unc\") { Some(h) => h, None if v.as_bytes().get(1) == Some(&b':') => return None, None => v },
+        None => r,
+    };
+    Some(r.split('\\').next().unwrap_or("").to_string())
 }
 
 fn obj(b: &[u8], path: &Path, stem: &str) -> Res<Vec<Part>> {
@@ -340,8 +477,10 @@ fn obj(b: &[u8], path: &Path, stem: &str) -> Res<Vec<Part>> {
     // тож їх виправляємо, коли відомо, скільки вершин було в попередніх шматках.
     enum Ev { Group(String), Use(String), Lib(String) }
     #[derive(Default)]
-    struct Chunk { pos: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>, vcol: Vec<[u8; 4]>, idx: Vec<u32>, uv: Vec<u32>, rel: Vec<u32>, rel_uv: Vec<u32>, ev: Vec<(usize, Ev)> }
-    let chunks: Vec<Chunk> = split(b, b'\n').into_par_iter().map(|b| {
+    struct Chunk { pos: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>, vcol: Vec<[u8; 4]>, idx: Vec<u32>, uv: Vec<u32>, rel: Vec<u32>, rel_uv: Vec<u32>, ev: Vec<(usize, Ev)>,
+        /// Грані з чотирьох і більше кутів: початок у `idx` і кількість кутів.
+        poly: Vec<(u32, u32)> }
+    let mut chunks: Vec<Chunk> = split(b, b'\n').into_par_iter().map(|b| {
         let mut c = Chunk::default();
         // Номер і ознака відносного.
         let mut poly: Vec<(u32, u32, bool, bool)> = vec![];
@@ -371,6 +510,7 @@ fn obj(b: &[u8], path: &Path, stem: &str) -> Res<Vec<Part>> {
                         let (u, ru) = if u.is_empty() { (u32::MAX, false) } else { fix(u, c.uvs.len()) };
                         poly.push((v, u, rv, ru));
                     }
+                    if poly.len() > 3 { c.poly.push((c.idx.len() as u32, poly.len() as u32)); }
                     for k in 2..poly.len() { for p in [poly[0], poly[k - 1], poly[k]] {
                         if p.2 { c.rel.push(c.idx.len() as u32); }
                         c.idx.push(p.0);
@@ -395,14 +535,36 @@ fn obj(b: &[u8], path: &Path, stem: &str) -> Res<Vec<Part>> {
     let mut pos: Vec<[f32; 3]> = Vec::with_capacity(total);
     let mut uvs: Vec<[f32; 2]> = vec![];
     let mut vcol: Vec<[u8; 4]> = vec![];
+    for c in &mut chunks {
+        for i in &c.rel { let v = &mut c.idx[*i as usize]; *v = u32::try_from(pos.len() as i64 + *v as i32 as i64).unwrap_or(u32::MAX); }
+        for i in &c.rel_uv { let v = &mut c.uv[*i as usize]; *v = u32::try_from(uvs.len() as i64 + *v as i32 as i64).unwrap_or(u32::MAX); }
+        if !c.vcol.is_empty() { vcol.resize(pos.len(), [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 255]); vcol.append(&mut c.vcol); }
+        pos.append(&mut c.pos);
+        uvs.append(&mut c.uvs);
+    }
+    // Усі вершини відомі: увігнуті грані ділимо наново, на тих самих місцях.
+    chunks.par_iter_mut().for_each(|c| {
+        if !c.uv.is_empty() { c.uv.resize(c.idx.len(), u32::MAX); }
+        let (mut v, mut u, mut t): (Vec<u32>, Vec<u32>, Vec<usize>) = (vec![], vec![], vec![]);
+        for (s, n) in std::mem::take(&mut c.poly) {
+            let (s, n) = (s as usize, n as usize);
+            let corner = |k: usize| s + if k < 2 { k } else { 3 * (k - 2) + 2 };
+            v.clear(); u.clear(); t.clear();
+            v.extend((0..n).map(|k| c.idx[corner(k)]));
+            polygon(n, |k| pos.get(v[k] as usize).copied().unwrap_or([f32::NAN; 3]).into(), |x| t.extend(x));
+            for (i, k) in t.iter().enumerate() { c.idx[s + i] = v[*k]; }
+            if !c.uv.is_empty() {
+                u.extend((0..n).map(|k| c.uv[corner(k)]));
+                for (i, k) in t.iter().enumerate() { c.uv[s + i] = u[*k]; }
+            }
+        }
+    });
     let mut mats = vec![Mat { color: None, tex: None }];
     let mut names: HashMap<String, usize> = HashMap::new();
     let mut groups = vec![new(stem.into())];
     groups[0].idx.reserve(faces);
     let mut mat = 0u32;
     for mut c in chunks {
-        for i in &c.rel { let v = &mut c.idx[*i as usize]; *v = u32::try_from(pos.len() as i64 + *v as i32 as i64).unwrap_or(u32::MAX); }
-        for i in &c.rel_uv { let v = &mut c.uv[*i as usize]; *v = u32::try_from(uvs.len() as i64 + *v as i32 as i64).unwrap_or(u32::MAX); }
         let mut at = 0;
         let end = c.idx.len();
         for (to, ev) in std::mem::take(&mut c.ev).into_iter().map(|(n, e)| (n, Some(e))).chain([(end, None)]) {
@@ -422,13 +584,10 @@ fn obj(b: &[u8], path: &Path, stem: &str) -> Res<Vec<Part>> {
                     if g.idx.is_empty() { g.name = if n.is_empty() { stem.into() } else { n } } else { groups.push(new(n)) }
                 }
                 Some(Ev::Use(n)) => mat = names.get(&n).copied().unwrap_or(0) as u32,
-                Some(Ev::Lib(n)) => mtl(&path.with_file_name(n), &mut mats, &mut names),
+                Some(Ev::Lib(n)) => mtl(path, Path::new(&n), &mut mats, &mut names),
                 None => {}
             }
         }
-        if !c.vcol.is_empty() { vcol.resize(pos.len(), [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 255]); vcol.append(&mut c.vcol); }
-        pos.append(&mut c.pos);
-        uvs.append(&mut c.uvs);
     }
     groups.retain(|g| !g.idx.is_empty());
     // Деякі експортери пишуть тисячі груп - тоді одне спільне тіло і зрозуміліше, і швидше.
@@ -550,7 +709,7 @@ fn ply(b: &[u8], stem: &str) -> Res<Vec<Part>> {
                         poly.push(v as u32);
                     }
                     if e.name == "face" && q.name.starts_with("vert") {
-                        for k in 2..poly.len() { p.idx.extend([poly[0], poly[k - 1], poly[k]]); }
+                        fill(&poly, &p.pos, &mut p.idx);
                     }
                 } else {
                     let Some(v) = read(q.ty) else { break 'all };
@@ -560,7 +719,7 @@ fn ply(b: &[u8], stem: &str) -> Res<Vec<Part>> {
             if vert {
                 p.pos.push(xyz.map(|i| i.map_or(0.0, |i| vals[i] as f32)));
                 if colored {
-                    let c = rgb.map(|i| { let i = i.unwrap(); if e.props[i].ty >= 6 { (vals[i] * 255.0) as u8 } else { vals[i] as u8 } });
+                    let c = rgb.map(|i| { let i = i.unwrap(); match e.props[i].ty { 6.. => (vals[i] * 255.0) as u8, 2..=5 if vals[i] > 255.0 || e.props[i].ty == 3 => (vals[i] / 257.0) as u8, _ => vals[i] as u8 } });
                     p.vcol.push([c[0], c[1], c[2], 255]);
                 }
             }
@@ -572,20 +731,41 @@ fn ply(b: &[u8], stem: &str) -> Res<Vec<Part>> {
 
 // ---------- OFF ----------
 
+/// Колір у рядку після `skip` чисел: цілі до 255 або дроби до одиниці.
+fn tint(l: &[u8], skip: usize) -> Option<[u8; 3]> {
+    let mut t = Tok::new(l);
+    for _ in 0..skip { t.next()?; }
+    let v = [t.next()?, t.next()?, t.next()?];
+    let k = if v.iter().any(|x| x.contains(&b'.')) { 255.0 } else { 1.0 };
+    Some([num(v[0])? * k, num(v[1])? * k, num(v[2])? * k].map(|c| c.clamp(0.0, 255.0) as u8))
+}
+
 fn off(b: &[u8], stem: &str) -> Res<Vec<Part>> {
     let clean: Vec<u8> = lines(b).flat_map(|l| {
         let e = memchr::memchr(b'#', l).unwrap_or(l.len());
         l[..e].iter().copied().chain([b'\n'])
     }).collect();
     let s = clean.trim_ascii_start();
-    let s = s.strip_prefix(b"OFF").ok_or("Підтримується лише звичайний текстовий OFF")?;
+    // Перед OFF можуть стояти літери: ST - текстура, C - колір, N - нормаль. Старі файли зовсім без заголовка.
+    let word = &s[..s.iter().position(|c| *c <= b' ').unwrap_or(s.len())];
+    let kind = word.strip_suffix(b"OFF").or(int(word).map(|_| &b""[..]).filter(|_| b[0].is_ascii_digit()));
+    let s = if word.ends_with(b"OFF") { &s[word.len()..] } else { s };
+    let (Some(kind @ (b"" | b"C" | b"N" | b"CN" | b"ST" | b"STC" | b"STN" | b"STCN")), false) = (kind, s.trim_ascii_start().starts_with(b"BINARY")) else { return err("Підтримується лише звичайний текстовий OFF") };
     let mut t = Tok::new(s);
     let mut n = || t.next().and_then(int).filter(|n| *n >= 0).map(|n| n as usize);
     let (Some(nv), Some(nf), Some(_)) = (n(), n(), n()) else { return err("Пошкоджений заголовок OFF") };
     let mut p = Part { name: stem.into(), ..Default::default() };
+    let skip = if kind.contains(&b'N') { 3 } else { 0 };
     for _ in 0..nv {
         let (Some(x), Some(y), Some(z)) = (t.f(), t.f(), t.f()) else { return err("Файл OFF обірваний") };
         p.pos.push([x, y, z]);
+        if !kind.is_empty() {
+            // Решта рядка: нормаль, колір, текстура.
+            let rest = &s[t.i..];
+            let l = &rest[..memchr::memchr(b'\n', rest).unwrap_or(rest.len())];
+            t.i += l.len();
+            if kind.contains(&b'C') { p.vcol.extend(tint(l, skip).map(|c| [c[0], c[1], c[2], 255])); }
+        }
     }
     // Грані читаємо по рядках: після індексів може стояти колір.
     let rest = &s[t.i.min(s.len())..];
@@ -593,7 +773,7 @@ fn off(b: &[u8], stem: &str) -> Res<Vec<Part>> {
         let mut t = Tok::new(l);
         let k = t.next().and_then(int).unwrap_or(0).max(0) as usize;
         let poly: Vec<u32> = (0..k).map_while(|_| t.next().and_then(int).map(|i| i as u32)).collect();
-        for k in 2..poly.len() { p.idx.extend([poly[0], poly[k - 1], poly[k]]); }
+        fill(&poly, &p.pos, &mut p.idx);
     }
     Ok(vec![p])
 }
@@ -627,7 +807,17 @@ fn local(n: &[u8]) -> &[u8] { memchr::memrchr(b':', n).map_or(n, |i| &n[i + 1..]
 fn unescape(b: &[u8]) -> String {
     let s = String::from_utf8_lossy(b);
     if !s.contains('&') { return s.into_owned(); }
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+    // Символи за номером: &#1064; або &#x428;
+    let mut o = String::with_capacity(s.len());
+    let mut r = &s[..];
+    while let Some(i) = r.find("&#") {
+        let (a, e) = (&r[i + 2..], r[i + 2..].bytes().take(9).position(|c| c == b';'));
+        let c = e.and_then(|e| match a[..e].strip_prefix(['x', 'X']) { Some(h) => u32::from_str_radix(h, 16).ok(), None => a[..e].parse().ok() }).and_then(char::from_u32);
+        o.push_str(&r[..i]);
+        match (c, e) { (Some(c), Some(e)) => { o.push(c); r = &a[e + 1..]; } _ => { o.push_str("&#"); r = a; } }
+    }
+    o.push_str(r);
+    o.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 /// Мінімальний потоковий розбір: лише теги, без побудови дерева.
 struct Tags<'a> { b: &'a [u8], i: usize }
@@ -642,7 +832,12 @@ impl<'a> Iterator for Tags<'a> {
             self.i += memchr::memmem::find(&b[self.i..], b"-->")? + 3;
             continue;
         }
-        let e = self.i + memchr::memchr(b'>', &b[self.i..])?;
+        let mut e = self.i + memchr::memchr(b'>', &b[self.i..])?;
+        // Знак > буває і всередині лапок: тоді тег ще не закінчився.
+        while !matches!(b[e - 1], b'"' | b'\'' | b'/' | b'?') && b[self.i..e].iter().filter(|c| **c == b'"').count() % 2 == 1 {
+            let Some(n) = memchr::memchr2(b'>', b'<', &b[e + 1..]).filter(|n| b[e + 1 + n] == b'>') else { break };
+            e += n + 1;
+        }
         let mut s = &b[self.i..e];
         self.i = e + 1;
         if s.starts_with(b"?") || s.starts_with(b"!") { continue; }
@@ -950,11 +1145,14 @@ fn excerpt(o: &Obj, tris: &[u32], map: &mut Vec<u32>) -> Obj {
 fn threemf(b: &[u8]) -> Res<(Vec<Part>, Print)> {
     let mut z = zip::ZipArchive::new(Cursor::new(b)).map_err(|_| "Архів 3MF пошкоджений")?;
     let names: Vec<String> = z.file_names().map(String::from).collect();
+    // Спільна на весь архів, інакше багато «бомб» разом забрали б усю пам'ять.
+    let mut left = ROOM * 2;
     let mut get = |n: &str| -> Option<Vec<u8>> {
         let real = names.iter().find(|r| r.trim_start_matches('/').eq_ignore_ascii_case(n))?;
         let mut v = vec![];
         // Межа - від архівів, що розпаковуються в нескінченність.
-        z.by_name(real).ok()?.take(4 << 30).read_to_end(&mut v).ok()?;
+        z.by_name(real).ok()?.take(ROOM.min(left)).read_to_end(&mut v).ok()?;
+        left -= v.len() as u64;
         Some(v)
     };
     let root = get("_rels/.rels").and_then(|r| {
@@ -1067,7 +1265,7 @@ fn amf(b: &[u8]) -> Res<Vec<Part>> {
     let mut un = vec![];
     let b = if b.starts_with(b"PK") {
         let mut z = zip::ZipArchive::new(Cursor::new(b)).map_err(|_| "Архів AMF пошкоджений")?;
-        z.by_index(0).map_err(|e| e.to_string())?.take(4 << 30).read_to_end(&mut un).map_err(|e| e.to_string())?;
+        z.by_index(0).map_err(|e| e.to_string())?.take(ROOM).read_to_end(&mut un).map_err(|e| e.to_string())?;
         &un[..]
     } else { b };
     let mut out: Vec<Part> = vec![];
@@ -1104,6 +1302,23 @@ fn amf(b: &[u8]) -> Res<Vec<Part>> {
 
 // ---------- glTF ----------
 
+/// Числа з glTF у будь-якому записі: gltfpack та інші стискачі зберігають їх цілими (KHR_mesh_quantization).
+fn packed<const N: usize>(a: &gltf::Accessor, bufs: &[Vec<u8>]) -> Vec<[f32; N]> {
+    use gltf::accessor::DataType::*;
+    let (Some(v), size) = (a.view(), a.data_type().size()) else { return vec![] };
+    let Some(b) = bufs.get(v.buffer().index()).and_then(|b| b.get(v.offset()..v.offset().checked_add(v.length())?)) else { return vec![] };
+    let step = v.stride().unwrap_or(a.size());
+    if a.dimensions().multiplicity() < N || step == 0 { return vec![]; }
+    let norm = |c: f32, max: f32| if a.normalized() { (c / max).max(-1.0) } else { c };
+    (0..a.count()).map_while(|i| {
+        let p = b.get(i.checked_mul(step)?.checked_add(a.offset())?..)?.get(..N * size)?;
+        Some(std::array::from_fn(|k| { let c = &p[k * size..]; match a.data_type() {
+            I8 => norm(c[0] as i8 as f32, 127.0), U8 => norm(c[0] as f32, 255.0),
+            I16 => norm(i16::from_le_bytes([c[0], c[1]]) as f32, 32767.0), U16 => norm(u16::from_le_bytes([c[0], c[1]]) as f32, 65535.0),
+            U32 => ru32(c, 0) as f32, F32 => rd32(c, 0),
+        } }))
+    }).collect()
+}
 /// Чи вміщуються в GLB усі шматки, які він обіцяє. Недокачаний файл інакше змушував би виділити до 4 ГБ пам'яті.
 fn glb_whole(b: &[u8]) -> bool {
     if !b.starts_with(b"glTF") { return b.trim_ascii_start().starts_with(b"{") || b.starts_with(b"\xef\xbb\xbf"); }
@@ -1114,40 +1329,97 @@ fn glb_whole(b: &[u8]) -> bool {
     while i == 12 || i < all { match n(i) { Some(k) if i + 8 + k <= all => i += 8 + k, _ => return false } }
     true
 }
+const MESHOPT: [&str; 2] = ["EXT_meshopt_compression", "KHR_meshopt_compression"];
+extern "C" {
+    fn meshopt_decodeVertexBuffer(out: *mut u8, count: usize, size: usize, data: *const u8, len: usize) -> i32;
+    fn meshopt_decodeIndexBuffer(out: *mut u8, count: usize, size: usize, data: *const u8, len: usize) -> i32;
+    fn meshopt_decodeIndexSequence(out: *mut u8, count: usize, size: usize, data: *const u8, len: usize) -> i32;
+    fn meshopt_decodeFilterOct(data: *mut u8, count: usize, stride: usize);
+    fn meshopt_decodeFilterQuat(data: *mut u8, count: usize, stride: usize);
+    fn meshopt_decodeFilterExp(data: *mut u8, count: usize, stride: usize);
+    fn meshopt_decodeFilterColor(data: *mut u8, count: usize, stride: usize);
+}
+/// Розпаковує одну ділянку даних glTF, стиснену meshopt. Опис ділянки - з файлу, тому перевіряємо все до виклику.
+fn meshopt(x: &gltf::json::Value, bufs: &[Vec<u8>]) -> Res<Vec<u8>> {
+    let broken = || "Пошкоджені дані glTF".to_string();
+    let n = |k: &str| x.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+    let (count, stride) = (n("count").ok_or_else(broken)?, n("byteStride").ok_or_else(broken)?);
+    let from = n("byteOffset").unwrap_or(0);
+    let src = n("buffer").and_then(|b| bufs.get(b)).zip(n("byteLength")).and_then(|(b, l)| b.get(from..from.checked_add(l)?)).ok_or_else(broken)?;
+    let size = count.checked_mul(stride).filter(|s| *s <= 1 << 30 && *s / 4096 <= src.len()).ok_or_else(broken)?;
+    if size == 0 { return Ok(vec![]); }
+    let mut out = vec![0u8; size];
+    let (o, d, l) = (out.as_mut_ptr(), src.as_ptr(), src.len());
+    // SAFETY: `out` має рівно count * stride байтів, а умови бібліотеки щодо count і stride перевірено.
+    let code = unsafe {
+        match x.get("mode").and_then(|v| v.as_str()).unwrap_or("") {
+            "ATTRIBUTES" if stride % 4 == 0 && stride <= 256 => meshopt_decodeVertexBuffer(o, count, stride, d, l),
+            "TRIANGLES" if count % 3 == 0 && (stride == 2 || stride == 4) => meshopt_decodeIndexBuffer(o, count, stride, d, l),
+            "INDICES" if stride == 2 || stride == 4 => meshopt_decodeIndexSequence(o, count, stride, d, l),
+            _ => return Err(broken()),
+        }
+    };
+    if code != 0 { return Err(broken()); }
+    unsafe {
+        match x.get("filter").and_then(|v| v.as_str()).unwrap_or("NONE") {
+            "NONE" => {}
+            "OCTAHEDRAL" if stride == 4 || stride == 8 => meshopt_decodeFilterOct(o, count, stride),
+            "QUATERNION" if stride == 8 => meshopt_decodeFilterQuat(o, count, stride),
+            "EXPONENTIAL" if stride % 4 == 0 => meshopt_decodeFilterExp(o, count, stride),
+            "COLOR" if stride == 4 || stride == 8 => meshopt_decodeFilterColor(o, count, stride),
+            _ => return Err(broken()),
+        }
+    }
+    Ok(out)
+}
+
 fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
     use base64::Engine;
-    let g = gltf::Gltf::from_slice_without_validation(b).map_err(|e| format!("Помилка glTF: {e}"))?;
-    if let Some(x) = g.document.extensions_required().find(|x| x.contains("draco") || x.contains("meshopt")) {
+    let g = gltf::Gltf::from_slice_without_validation(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b)).map_err(|e| { if std::env::var_os("SHYBKA_DEBUG").is_some() { eprintln!("{e}"); } "Пошкоджені дані glTF" })?;
+    if let Some(x) = g.document.extensions_required().find(|x| x.contains("draco")) {
         return err(format!("Стиснений glTF ({x}) не підтримується"));
     }
     let mut bufs: Vec<Vec<u8>> = vec![];
     for q in g.buffers() {
+        // Порожнє місце, куди розпаковуються стиснені meshopt дані.
+        if MESHOPT.iter().any(|x| q.extension_value(x).is_some()) && !matches!(q.source(), gltf::buffer::Source::Uri(_)) {
+            bufs.push(vec![]);
+            continue;
+        }
         let mut d = match q.source() {
             gltf::buffer::Source::Bin => g.blob.clone().unwrap_or_default(),
             gltf::buffer::Source::Uri(u) if u.starts_with("data:") => base64::engine::general_purpose::STANDARD
                 .decode(u.split_once(',').map_or("", |x| x.1)).map_err(|_| "Пошкоджені дані glTF")?,
             gltf::buffer::Source::Uri(u) => {
-                let f: PathBuf = path.with_file_name(percent(u));
-                std::fs::read(&f).map_err(|_| format!("Не знайдено файл «{u}», який належить до цієї моделі"))?
+                sibling(path, &percent(u)).ok_or_else(|| format!("Не знайдено файл «{u}», який належить до цієї моделі"))?
             }
         };
         if d.len() + 4 < q.length() { return err("Файл glTF обірваний"); }
         if d.len() < q.length() { d.resize(q.length(), 0); }
         bufs.push(d);
     }
+    for v in g.views() {
+        let Some(x) = MESHOPT.iter().find_map(|x| v.extension_value(x)) else { continue };
+        let (at, to) = (v.offset(), v.buffer().index());
+        let d = meshopt(x, &bufs)?;
+        let Some(end) = at.checked_add(d.len()).filter(|e| *e <= v.buffer().length()) else { return err("Пошкоджені дані glTF") };
+        if bufs[to].len() < end { bufs[to].resize(end, 0); }
+        bufs[to][at..end].copy_from_slice(&d);
+    }
     // glTF: метри, вісь Y вгору. Переводимо в міліметри і Z вгору.
     let base = Mat4::from_scale(Vec3::splat(1000.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
-    fn node(n: gltf::Node, m: Mat4, bufs: &[Vec<u8>], path: &Path, cache: &mut HashMap<usize, Option<Arc<Texture>>>, depth: u32, steps: &mut u32, out: &mut Vec<Part>) {
+    fn node(n: gltf::Node, m: Mat4, bufs: &[Vec<u8>], path: &Path, cache: &mut HashMap<usize, Option<Arc<Texture>>>, depth: u32, steps: &mut (u32, usize), out: &mut Vec<Part>) {
         // Вузли, що посилаються один на одного, множилися б без кінця.
-        *steps += 1;
-        if depth > 64 || *steps > 200_000 { return; }
+        steps.0 += 1;
+        if depth > 64 || steps.0 > 200_000 || steps.1 > MAX_TRIS { return; }
         let m = m * Mat4::from_cols_array_2d(&n.transform().matrix());
         if let Some(mesh) = n.mesh() {
             for pr in mesh.primitives() {
                 use gltf::mesh::Mode;
                 let r = pr.reader(|b| bufs.get(b.index()).map(|d| &d[..]));
-                let Some(it) = r.read_positions() else { continue };
-                let pos: Vec<[f32; 3]> = it.map(|p| m.transform_point3(p.into()).to_array()).collect();
+                let Some(a) = pr.get(&gltf::Semantic::Positions) else { continue };
+                let raw: Vec<[f32; 3]> = if a.data_type() == gltf::accessor::DataType::F32 { r.read_positions().map(|i| i.collect()).unwrap_or_default() } else { packed(&a, bufs) };
+                let pos: Vec<[f32; 3]> = raw.into_iter().map(|p| m.transform_point3(p.into()).to_array()).collect();
                 let raw: Vec<u32> = r.read_indices().map(|i| i.into_u32().collect()).unwrap_or_else(|| (0..pos.len() as u32).collect());
                 let idx = match pr.mode() {
                     Mode::Triangles => raw,
@@ -1155,6 +1427,9 @@ fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
                     Mode::TriangleFan => (2..raw.len()).flat_map(|i| [raw[0], raw[i - 1], raw[i]]).collect(),
                     _ => continue,
                 };
+                // Та сама сітка може стояти в тисячах вузлів.
+                steps.1 += idx.len() / 3;
+                if steps.1 > MAX_TRIS { return; }
                 let c = pr.material().pbr_metallic_roughness().base_color_factor();
                 let srgb = |c: f32| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
                 let vcol = r.read_colors(0).map(|v| v.into_rgba_f32().map(|k| [srgb(k[0] * c[0]), srgb(k[1] * c[1]), srgb(k[2] * c[2]), 255]).collect()).unwrap_or_default();
@@ -1172,16 +1447,31 @@ fn gltf_file(b: &[u8], path: &Path) -> Res<Vec<Part>> {
                         },
                     }).clone()
                 });
-                let uv = info.filter(|_| tex.is_some()).and_then(|t| r.read_tex_coords(t.tex_coord())).map(|i| i.into_f32().collect()).unwrap_or_default();
+                let uv = info.filter(|_| tex.is_some()).and_then(|t| {
+                    let x = t.texture_transform();
+                    let a = pr.get(&gltf::Semantic::TexCoords(x.as_ref().and_then(|x| x.tex_coord()).unwrap_or(t.tex_coord())))?;
+                    let mut uv: Vec<[f32; 2]> = packed(&a, bufs);
+                    if let Some(x) = x {
+                        let (o, (sin, cos), k) = (x.offset(), x.rotation().sin_cos(), x.scale());
+                        for p in &mut uv { let (u, v) = (p[0] * k[0], p[1] * k[1]); *p = [o[0] + cos * u + sin * v, o[1] - sin * u + cos * v]; }
+                    }
+                    Some(uv)
+                }).unwrap_or_default();
                 out.push(Part { name, color, pos, idx, vcol, uv, tex, ..Default::default() });
             }
         }
         for c in n.children() { node(c, m, bufs, path, cache, depth + 1, steps, out); }
     }
-    let (mut out, mut cache, mut steps) = (vec![], HashMap::new(), 0);
-    if let Some(s) = g.default_scene().or_else(|| g.scenes().next()) {
+    let (mut out, mut cache, mut steps) = (vec![], HashMap::new(), (0, 0));
+    // Вказаної сцени може й не бути, а сам список - порожній: тоді показуємо всі вузли верхнього рівня.
+    let scene = g.document.as_json().scene.map_or(0, |i| i.value());
+    if let Some(s) = g.scenes().nth(scene).or_else(|| g.scenes().next()) {
         for n in s.nodes() { node(n, base, &bufs, path, &mut cache, 0, &mut steps, &mut out); }
+    } else {
+        let inner: std::collections::HashSet<usize> = g.nodes().flat_map(|n| n.children().map(|c| c.index()).collect::<Vec<_>>()).collect();
+        for n in g.nodes().filter(|n| !inner.contains(&n.index())) { node(n, base, &bufs, path, &mut cache, 0, &mut steps, &mut out); }
     }
+    if steps.1 > MAX_TRIS { return err("Модель надто велика"); }
     Ok(out)
 }
 fn percent(s: &str) -> String {
@@ -1197,6 +1487,27 @@ fn percent(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Куб після `gltfpack -cc`, і той самий файл із зіпсованими даними.
+    #[test]
+    fn meshopt_gltf() {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD.decode("Z2xURgIAAAD0BAAAbAQAAEpTT057ImFzc2V0Ijp7InZlcnNpb24iOiIyLjAiLCJnZW5lcmF0b3IiOiJnbHRmcGFjayAxLjMifSwiZXh0ZW5zaW9uc1VzZWQiOlsiS0hSX21lc2hfcXVhbnRpemF0aW9uIiwiRVhUX21lc2hvcHRfY29tcHJlc3Npb24iXSwiZXh0ZW5zaW9uc1JlcXVpcmVkIjpbIktIUl9tZXNoX3F1YW50aXphdGlvbiIsIkVYVF9tZXNob3B0X2NvbXByZXNzaW9uIl0sImJ1ZmZlcnMiOlt7ImJ5dGVMZW5ndGgiOjEwOH0seyJieXRlTGVuZ3RoIjoxMzYsImV4dGVuc2lvbnMiOnsiRVhUX21lc2hvcHRfY29tcHJlc3Npb24iOnsiZmFsbGJhY2siOnRydWV9fX1dLCJidWZmZXJWaWV3cyI6W3siYnVmZmVyIjoxLCJieXRlT2Zmc2V0IjowLCJieXRlTGVuZ3RoIjo2NCwiYnl0ZVN0cmlkZSI6OCwidGFyZ2V0IjozNDk2MiwiZXh0ZW5zaW9ucyI6eyJFWFRfbWVzaG9wdF9jb21wcmVzc2lvbiI6eyJidWZmZXIiOjAsImJ5dGVPZmZzZXQiOjAsImJ5dGVMZW5ndGgiOjc0LCJieXRlU3RyaWRlIjo4LCJtb2RlIjoiQVRUUklCVVRFUyIsImNvdW50Ijo4fX19LHsiYnVmZmVyIjoxLCJieXRlT2Zmc2V0Ijo2NCwiYnl0ZUxlbmd0aCI6NzIsInRhcmdldCI6MzQ5NjMsImV4dGVuc2lvbnMiOnsiRVhUX21lc2hvcHRfY29tcHJlc3Npb24iOnsiYnVmZmVyIjowLCJieXRlT2Zmc2V0Ijo3NiwiYnl0ZUxlbmd0aCI6MjksImJ5dGVTdHJpZGUiOjIsIm1vZGUiOiJUUklBTkdMRVMiLCJjb3VudCI6MzZ9fX1dLCJhY2Nlc3NvcnMiOlt7ImJ1ZmZlclZpZXciOjAsImJ5dGVPZmZzZXQiOjAsImNvbXBvbmVudFR5cGUiOjUxMjMsImNvdW50Ijo4LCJ0eXBlIjoiVkVDMyIsIm1pbiI6WzAsMCwwXSwibWF4IjpbMTYzODMsMTYzODMsMTYzODNdfSx7ImJ1ZmZlclZpZXciOjEsImJ5dGVPZmZzZXQiOjAsImNvbXBvbmVudFR5cGUiOjUxMjMsImNvdW50IjozNiwidHlwZSI6IlNDQUxBUiJ9XSwibWVzaGVzIjpbeyJwcmltaXRpdmVzIjpbeyJhdHRyaWJ1dGVzIjp7IlBPU0lUSU9OIjowfSwiaW5kaWNlcyI6MX1dfV0sIm5vZGVzIjpbeyJtZXNoIjowLCJ0cmFuc2xhdGlvbiI6WzAsMCwwXSwic2NhbGUiOls2LjEwMzg4ODE1ZS0wNSw2LjEwMzg4ODE1ZS0wNSw2LjEwMzg4ODE1ZS0wNV19XSwic2NlbmVzIjpbeyJub2RlcyI6WzBdfV0sInNjZW5lIjowfSAgbAAAAEJJTgCgAQECAAABAwMAAH59AQZkAAABD/wAAH59fn1+ARAgAAABMDAAAH59AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4fAgMBEAFSAWAAM1AwB2h1ZneKmGZYlomAFpAAAAAAA=").unwrap();
+        let l = super::load_bytes(&b, std::path::Path::new("a.glb"), false).unwrap();
+        assert_eq!(l.parts.iter().map(|p| p.tris()).sum::<usize>(), 12);
+        let (mut lo, mut hi) = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
+        for p in l.parts.iter().flat_map(|p| &p.pos) { lo = lo.min((*p).into()); hi = hi.max((*p).into()); }
+        assert!((hi - lo - glam::Vec3::splat(1000.0)).abs().max_element() < 1.0);
+        for i in 20..b.len() { let mut c = b.clone(); c[i] ^= 0x35; let _ = super::load_bytes(&c, std::path::Path::new("a.glb"), false); }
+    }
+
+    #[test]
+    fn zstd_frames() {
+        let b: &[u8] = &[40, 181, 47, 253, 32, 8, 65, 0, 0, 66, 76, 69, 78, 68, 69, 82, 45, 40, 181, 47, 253, 32, 160, 93, 0, 0, 32, 118, 51, 48, 48, 1, 0, 153, 41, 71, 4, 94, 42, 77, 24, 3, 0, 0, 0, 120, 121, 122];
+        let v = super::unpacked(b).unwrap();
+        assert!(v.len() == 168 && v.starts_with(b"BLENDER-v300v300"));
+        for i in 0..b.len() { let _ = super::unpacked(&b[..i]); let mut c = b.to_vec(); c[i] ^= 0xa5; let _ = super::unpacked(&c); }
+    }
+
     use super::{is_dark, shown};
     #[test]
     fn black_stays_black() {
@@ -1207,7 +1518,58 @@ mod tests {
         assert!(is_dark([30, 30, 30]) && !is_dark([184, 184, 182]));
     }
     use super::{load_bytes, Role};
+    use std::path::Path;
     use std::io::Write;
+    fn area(name: &str, b: &[u8]) -> f32 { let l = load_bytes(b, std::path::Path::new(name), false).unwrap(); l.parts.iter().map(|p| (0..p.tris()).map(|t| { let t = p.tri(t); (t[1] - t[0]).cross(t[2] - t[0]).length() / 2.0 }).sum::<f32>()).sum() }
+    /// Увігнута грань у вигляді літери «П» має площу 7; ділення віялом давало 13.
+    #[test]
+    fn concave_faces_stay_inside() {
+        let p = ["0 0 0", "1 0 0", "1 2 0", "2 2 0", "2 0 0", "3 0 0", "3 3 0", "0 3 0"];
+        let obj = p.map(|p| format!("v {p}\n")).concat();
+        assert_eq!(area("a.obj", format!("{obj}f 1 2 3 4 5 6 7 8\n").as_bytes()), 7.0);
+        assert_eq!(area("a.obj", format!("{obj}f -1 -2 -3 -4 -5 -6 -7 -8\n").as_bytes()), 7.0);
+        assert_eq!(area("a.obj", format!("{obj}f 1 2 3 4 \\\n5 6 7 8\n").as_bytes()), 7.0);
+        assert_eq!(area("a.off", format!("OFF\n8 1 0\n{}\n8 0 1 2 3 4 5 6 7\n", p.join("\n")).as_bytes()), 7.0);
+        assert_eq!(area("a.ply", format!("ply\nformat ascii 1.0\nelement vertex 8\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n{}\n8 0 1 2 3 4 5 6 7\n", p.join("\n")).as_bytes()), 7.0);
+        let wrl = format!("#VRML V2.0 utf8\nShape {{ geometry IndexedFaceSet {{ coord Coordinate {{ point [{}] }} coordIndex [0 1 2 3 4 5 6 7 -1] }} }}", p.join(","));
+        assert_eq!(area("a.wrl", wrl.as_bytes()), 7.0);
+        let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        z.write_all(wrl.as_bytes()).unwrap();
+        assert_eq!(area("a.wrl", &z.finish().unwrap()), 7.0);
+    }
+    #[test]
+    fn text_in_any_encoding() {
+        let obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n";
+        let stl = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid\n";
+        for (n, t) in [("a.obj", obj), ("a.stl", stl)] {
+            let wide = |f: fn(u16) -> [u8; 2]| std::iter::once(0xfeff).chain(t.encode_utf16()).flat_map(f).collect::<Vec<u8>>();
+            for b in [t.into(), format!("\u{feff}{t}").into(), t.replace('\n', "\r").into(), t.replace('\n', "\r\n").into(), wide(u16::to_le_bytes), wide(u16::to_be_bytes)] { assert_eq!(area(n, &b), 0.5); }
+        }
+    }
+    #[test]
+    fn colored_off() {
+        let l = load_bytes(b"COFF\n3 1 0\n0 0 0 255 0 0 255\n1 0 0 0 255 0 255\n0 1 0 0.0 0.0 1.0 1.0\n3 0 1 2\n", std::path::Path::new("a.off"), false).unwrap();
+        assert_eq!(l.parts[0].vcol, [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+        assert_eq!(area("a.off", b"3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"), 0.5);
+        assert!(load_bytes(b"OFF BINARY\n1", std::path::Path::new("a.off"), false).is_err());
+    }
+    /// Квантовані координати (gltfpack), порожній список сцен і вузол, що містить сам себе (glTF 1.0).
+    #[test]
+    fn odd_gltf() {
+        use base64::Engine;
+        let b: Vec<u8> = [0u16, 0, 0, 0, 65535, 0, 0, 0, 0, 65535, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d = base64::engine::general_purpose::STANDARD.encode(&b);
+        let g = format!(r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"accessors":[{{"bufferView":0,"componentType":5123,"normalized":true,"count":3,"type":"VEC3"}}],"bufferViews":[{{"buffer":0,"byteLength":24,"byteStride":8,"target":34962}}],"buffers":[{{"byteLength":24,"uri":"data:application/octet-stream;base64,{d}"}}]}}"#);
+        assert!((area("a.gltf", g.as_bytes()) - 500_000.0).abs() < 1.0);
+        let old = br#"{"asset":{"version":"1.0"},"scene":"s","scenes":{"s":{"nodes":["n"]}},"nodes":{"n":{"children":["n"]}}}"#;
+        assert!(load_bytes(old, std::path::Path::new("a.gltf"), false).is_err());
+    }
+    #[test]
+    fn names_in_3mf() {
+        assert_eq!(super::unescape("&#1064;&#x438;бка &amp;#38; &#; &# &#xFFFFFFFF;".as_bytes()), "Шибка &#38; &#; &# &#xFFFFFFFF;");
+        let t: Vec<_> = super::tags(br#"<a name="1 > 2" id="3"><b/><c d="x>">"#).map(|t| (String::from_utf8_lossy(t.name).into_owned(), t.id("id"))).collect();
+        assert_eq!(t, [("a".into(), Some(3)), ("b".into(), None), ("c".into(), None)]);
+    }
     fn zip(files: &[(&str, String)]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
         for (n, t) in files { z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap(); z.write_all(t.as_bytes()).unwrap(); }
@@ -1284,6 +1646,38 @@ mod tests {
         for n in 4..32 { assert!(!super::glb_whole(&b[..n]), "{n}"); }
         b[15] = 0xf0;
         assert!(!super::glb_whole(&b));
+    }
+    /// Модель не має права звертатися до чужого комп'ютера, а без диска - взагалі до жодного файлу.
+    #[test]
+    fn strangers_are_not_asked() {
+        let h = |s: &str| super::host(Path::new(s));
+        for (s, want) in [(r"\\Evil\s\a.mtl", Some("evil")), ("//evil/s/a.png", Some("evil")), (r"\/evil\s", Some("evil")), (r"\\?\UNC\evil\s", Some("evil")), (r"\??\UNC\evil\s", Some("evil")), (r"\\.\pipe\x", Some(".")),
+            (r"\\?\C:\a.mtl", None), (r"C:\a.mtl", None), ("/tmp/a.mtl", None), ("a.mtl", None)] { assert_eq!(h(s).as_deref(), want, "{s}"); }
+        let d = std::env::temp_dir().join(format!("shybka-сусіди-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.mtl"), "newmtl r\nKd 1 0 0\n").unwrap();
+        let f = d.join("a.obj");
+        let color = |lib: &str, disk| load_bytes(format!("mtllib {lib}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl r\nf 1 2 3\n").as_bytes(), &f, disk).unwrap().parts[0].color;
+        assert_eq!(color("a.mtl", true), Some([255, 0, 0]));
+        assert_eq!(color(d.join("a.mtl").to_str().unwrap(), true), Some([255, 0, 0]));
+        assert_eq!(color("a.mtl", false), None);
+        // Нескінченний пристрій і тека.
+        for lib in ["/dev/zero", ".", ""] { assert_eq!(color(lib, true), None); }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn deep_colors_in_ply() {
+        let t = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty ushort red\nproperty ushort green\nproperty ushort blue\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 65535 32896 0\n1 0 0 0 0 0\n0 1 0 0 0 0\n3 0 1 2\n";
+        assert_eq!(load_bytes(t.as_bytes(), "a.ply".as_ref(), false).unwrap().parts[0].vcol[0], [255, 128, 0, 255]);
+    }
+    /// Маленький файл, у якому одна сітка повторена десятки тисяч разів, не забирає всю пам'ять.
+    #[test]
+    fn repeated_mesh_has_a_limit() {
+        let kids = |n: usize, to: usize| format!(r#"{{"children":[{}]}}"#, vec![to.to_string(); n].join(","));
+        let mesh = r#""meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]"#;
+        let g = format!(r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{},{},{{"mesh":0}}],{mesh},"accessors":[{{"componentType":5126,"count":3,"type":"VEC3","bufferView":0}},{{"componentType":5121,"count":300000,"type":"SCALAR","bufferView":1}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteLength":300000}}],"buffers":[{{"byteLength":300000,"uri":"data:;base64,{}"}}]}}"#, kids(100, 1), kids(100, 2), "AAAA".repeat(100_000));
+        // 10 000 копій по 100 000 трикутників: зупиняємося на межі.
+        assert_eq!(super::gltf_file(g.as_bytes(), Path::new("")).err().as_deref(), Some("Модель надто велика"));
     }
     #[test]
     fn looped_gltf_ends() {

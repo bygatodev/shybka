@@ -631,7 +631,8 @@ void SMDImporter::ParseFile() {
 
     // read line per line ...
     for ( ;; ) {
-        if(!SkipSpacesAndLineEnd(szCurrent,&szCurrent, mEnd)) {
+        // Shybka: nothing is left after the terminating zero, and skipping it would never end
+        if(!SkipSpacesAndLineEnd(szCurrent,&szCurrent, mEnd) || szCurrent >= mEnd || !*szCurrent) {
             break;
         }
 
@@ -725,6 +726,7 @@ unsigned int SMDImporter::GetTextureIndex(const std::string& filename) {
 // Parse the nodes section of the file
 void SMDImporter::ParseNodesSection(const char* szCurrent, const char** szCurrentOut, const char *end) {
     for ( ;; ) {
+        if (szCurrent >= end || !*szCurrent) break;
         // "end\n" - Ends the nodes section
         if (0 == ASSIMP_strincmp(szCurrent, "end", 3) && IsSpaceOrNewLine(*(szCurrent+3))) {
             szCurrent += 4;
@@ -742,7 +744,7 @@ void SMDImporter::ParseTrianglesSection(const char *szCurrent, const char **szCu
     // Parse a triangle, parse another triangle, parse the next triangle ...
     // and so on until we reach a token that looks quite similar to "end"
     for ( ;; ) {
-        if(!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end)) {
+        if(!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end) || !*szCurrent) {
             break;
         }
 
@@ -760,7 +762,7 @@ void SMDImporter::ParseTrianglesSection(const char *szCurrent, const char **szCu
 void SMDImporter::ParseVASection(const char *szCurrent, const char **szCurrentOut, const char *end) {
     unsigned int iCurIndex = 0;
     for ( ;; ) {
-        if (!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end)) {
+        if (!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end) || !*szCurrent) {
             break;
         }
 
@@ -803,7 +805,7 @@ void SMDImporter::ParseVASection(const char *szCurrent, const char **szCurrentOu
 void SMDImporter::ParseSkeletonSection(const char *szCurrent, const char **szCurrentOut, const char *end) {
     int iTime = 0;
     for ( ;; ) {
-        if (!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end)) {
+        if (!SkipSpacesAndLineEnd(szCurrent,&szCurrent, end) || !*szCurrent) {
             break;
         }
 

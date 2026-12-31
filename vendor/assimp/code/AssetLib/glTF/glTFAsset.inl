@@ -128,12 +128,19 @@ Ref<T> LazyDict<T>::Get(const char *id) {
         throw DeadlyImportError("GLTF: Object with id \"", id, "\" is not a JSON object");
     }
 
+    // Shybka: a node that contains itself would otherwise exhaust the stack
+    const std::string key(id);
+    if (mReading.size() > 1000 || !mReading.insert(key).second) {
+        throw DeadlyImportError("GLTF: Object with id \"", key, "\" in \"", mDictId, "\" has recursive reference to itself");
+    }
+
     // create an instance of the given type
-    T *inst = new T();
-    inst->id = id;
+    std::unique_ptr<T> inst(new T());
+    inst->id = key;
     ReadMember(obj->value, "name", inst->name);
     inst->Read(obj->value, mAsset);
-    return Add(inst);
+    mReading.erase(key);
+    return Add(inst.release());
 }
 
 template <class T>
@@ -398,6 +405,13 @@ inline uint8_t *Accessor::GetPointer() {
             return &bufferView->buffer->EncodedRegion_Current->DecodedData[offset - begin];
     }
 
+    // Shybka: never trust the sizes a damaged file declares
+    if (count) {
+        const size_t size = bufferView->buffer->byteLength, elem = GetElementSize(), step = byteStride ? byteStride : elem;
+        if (!elem || offset > size || elem > size - offset || (count - 1) > (size - offset - elem) / step) {
+            throw DeadlyImportError("GLTF: accessor \"", id, "\" points outside of its buffer");
+        }
+    }
     return basePtr + offset;
 }
 
@@ -432,7 +446,7 @@ bool Accessor::ExtractData(T *&outData) {
     const size_t stride = byteStride ? byteStride : elemSize;
 
     const size_t targetElemSize = sizeof(T);
-    ai_assert(elemSize <= targetElemSize);
+    if (elemSize > targetElemSize) throw DeadlyImportError("GLTF: accessor \"", id, "\" has an unexpected element type");
 
     ai_assert(count * stride <= bufferView->byteLength);
 
@@ -471,6 +485,7 @@ T Accessor::Indexer::GetValue(int i) {
     ai_assert(data);
     ai_assert(i * stride < accessor.bufferView->byteLength);
     T value = T();
+    if (!data || elemSize > sizeof(T)) throw DeadlyImportError("GLTF: unexpected index type");
     memcpy(&value, data + i * stride, elemSize);
     //value >>= 8 * (sizeof(T) - elemSize);
     return value;
@@ -495,6 +510,9 @@ inline void Image::Read(Value &obj, Asset &r) {
                 if (ReadMember(*ext, "bufferView", bufferViewId)) {
                     Ref<BufferView> bv = r.bufferViews.Get(bufferViewId);
                     if (bv) {
+                        if (!bv->buffer || !bv->buffer->GetPointer() || bv->byteOffset > bv->buffer->byteLength || bv->byteLength > bv->buffer->byteLength - bv->byteOffset) {
+                            throw DeadlyImportError("GLTF: image lies outside of its buffer");
+                        }
                         mDataLength = bv->byteLength;
                         mData.reset(new uint8_t[mDataLength]);
                         memcpy(mData.get(), bv->buffer->GetPointer() + bv->byteOffset, mDataLength);

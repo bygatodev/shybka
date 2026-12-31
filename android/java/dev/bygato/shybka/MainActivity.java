@@ -218,7 +218,8 @@ public class MainActivity extends NativeActivity {
         if (n.indexOf('.') < 0) {
             String t = null;
             try { t = getContentResolver().getType(u); } catch (RuntimeException e) { /* без типу */ }
-            if (t != null) n += t.contains("stl") || t.endsWith("/sla") ? ".stl" : t.contains("3mf") || t.contains("3dmanufacturing") ? ".3mf" : t.endsWith("/obj") ? ".obj" : t.startsWith("model/gltf-binary") ? ".glb" : "";
+            if (t != null) n += t.contains("stl") || t.endsWith("/sla") ? ".stl" : t.contains("3mf") || t.contains("3dmanufacturing") ? ".3mf" : t.endsWith("/obj") ? ".obj" : t.startsWith("model/gltf-binary") ? ".glb"
+                : t.contains("step") || t.endsWith("/p21") ? ".step" : t.contains("iges") ? ".igs" : t.contains("dxf") ? ".dxf" : t.contains("usdz") ? ".usdz" : t.contains("collada") ? ".dae" : t.contains("vrml") ? ".wrl" : t.endsWith("ply") ? ".ply" : t.contains("amf") ? ".amf" : "";
         }
         return n;
     }

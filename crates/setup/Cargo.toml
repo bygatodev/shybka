@@ -1,6 +1,6 @@
 [package]
 name = "shybka-setup"
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 authors = ["gato"]
 license = "Apache-2.0"

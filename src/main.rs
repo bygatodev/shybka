@@ -5,6 +5,7 @@ mod camera;
 #[cfg(feature = "mobile")]
 mod droid;
 mod gl;
+mod help;
 mod icons;
 mod lang;
 #[cfg(target_os = "macos")]
@@ -96,21 +97,62 @@ fn save_setting(name: &str, v: &str) {
     let _ = f.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(f, v);
 }
-/// Розмір вікна між запусками. Розгорнуте пам'ятає і свій звичайний розмір.
+/// Розмір і місце вікна між запусками. Розгорнуте пам'ятає і свій звичайний розмір.
+/// Розмір у точках (не залежить від масштабу екрана), місце в пікселях: вони спільні для всіх моніторів.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Win { size: Vec2, max: bool }
+struct Win { size: Vec2, max: bool, at: Option<[i32; 2]> }
 impl Win {
-    const MIN: Vec2 = vec2(760.0, 460.0);
+    /// Саме стільки точок має половина екрана 1920 із масштабом 150%.
+    const MIN: Vec2 = vec2(640.0, 420.0);
     fn load() -> Win { Self::parse(&setting("window")) }
+    /// «1180 760», «1180 760 max», «1180 760 max -900 40», «1180 760 at 100 50».
     fn parse(s: &str) -> Win {
         let mut it = s.split_whitespace();
         let mut n = || it.next()?.parse::<f32>().ok().filter(|v| (1.0..20_000.0).contains(v));
         let size = n().zip(n()).map_or(vec2(1180.0, 760.0), |(w, h)| vec2(w, h).max(Self::MIN));
-        Win { size, max: it.next() == Some("max") }
+        let max = it.next() == Some("max");
+        // Згорнуте вікно Windows тримає далеко за екраном: таке місце не беремо.
+        let mut n = || it.next()?.parse::<i32>().ok().filter(|v| v.abs() < 30_000);
+        Win { size, max, at: n().zip(n()).map(|(x, y)| [x, y]) }
     }
-    fn text(self) -> String { format!("{:.0} {:.0}{}", self.size.x, self.size.y, if self.max { " max" } else { "" }) }
+    fn text(self) -> String {
+        let at = self.at.map_or(String::new(), |[x, y]| format!("{} {x} {y}", if self.max { "" } else { " at" }));
+        format!("{:.0} {:.0}{}{at}", self.size.x, self.size.y, if self.max { " max" } else { "" })
+    }
     /// Скільки влазить на екран разом із заголовком вікна й панеллю завдань.
     fn fit(size: Vec2, screen: Vec2) -> Vec2 { size.min(screen - vec2(16.0, 88.0)).max(Self::MIN) }
+    /// Найбільший масштаб, за якого найменше вікно ще вміщується на екран.
+    fn roof(screen: Vec2) -> f32 { ((screen.x - 16.0) / Self::MIN.x).min((screen.y - 88.0) / Self::MIN.y).max(ZOOMS[0] as f32 / 100.0) }
+    /// Де поставити вікно: лише якщо там досі є монітор, і так, щоб заголовок було видно. `n` - скільки вікон уже відкрито.
+    fn place(self, n: usize) -> Option<[i32; 3]> {
+        let [x, y] = self.at?;
+        let [l, t, r, b, main] = sys::area_at(x, y)?;
+        // Розгорнуте на головному моніторі Windows ставить саме.
+        if self.max { return (main == 0).then_some([l + 40, t + 40, 1]); }
+        let shift = 32 * (n % 8) as i32;
+        Some([(x + shift).clamp(l - 8, (r - 200).max(l)), (y + shift).clamp(t, (b - 120).max(t)), 0])
+    }
+}
+/// Масштаб кнопок і літер у відсотках.
+const ZOOMS: [u16; 9] = [70, 80, 90, 100, 110, 125, 150, 175, 200];
+/// Наскільки зменшити кнопки в тісному вікні: не більш як на п'яту частину, кроками, щоб літери не мерехтіли. `wide` - ширина верхнього ряду.
+fn snug(win: Vec2, wide: f32) -> f32 { ((win.x / wide).min(win.y / 525.0) * 20.0 + 0.001).floor().clamp(16.0, 20.0) / 20.0 }
+/// Де стоять панелі, щоб вони не заходили одна на одну. Нижній ряд малюється останнім, тож беремо його з минулого кадру.
+#[derive(Default)]
+struct Places { low: Vec<Rect>, side: Option<Rect>, cube: Option<Rect>, menu: Option<Rect> }
+impl Places {
+    /// Верх нижніх панелей, які дістають до смуги `x`.
+    fn floor(&self, x: std::ops::Range<f32>, bottom: f32) -> f32 { self.low.iter().filter(|r| r.left() < x.end + 8.0 && r.right() > x.start - 8.0).map(|r| r.top()).fold(bottom, f32::min) - 8.0 }
+    /// Чи накриває це місце відкрите меню.
+    fn under(&self, r: Option<Rect>) -> bool { self.menu.zip(r).is_some_and(|(m, r)| m.expand(4.0).intersects(r)) }
+    /// Вільна смуга вгорі між панелями: ліворуч і праворуч.
+    fn gap(&self, w: f32) -> (f32, f32) {
+        let mut g = (10.0_f32, w - 10.0);
+        for r in [self.side, self.cube, self.menu].into_iter().flatten().filter(|r| r.top() < 100.0) {
+            if r.center().x < w * 0.5 { g.0 = g.0.max(r.right() + 8.0) } else { g.1 = g.1.min(r.left() - 8.0) }
+        }
+        g
+    }
 }
 fn rgb(c: Color32) -> [f32; 3] { [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0) }
 
@@ -221,7 +263,7 @@ fn start(tx: &Sender<Msg>, path: PathBuf, note: bool) {
         let parts = res.as_ref().map(|r| r.parts.clone()).unwrap_or_default();
         post(&tx, Msg::Loaded { gen, path: path.clone(), res, ms: t.elapsed().as_millis() });
         let mut files: Vec<PathBuf> = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
-            .map(|e| e.path()).filter(|p| formats::reader(&load::ext(p)).is_some() && p.is_file()).collect();
+            .map(|e| e.path()).filter(|p| { let e = load::ext(p); formats::all().any(|a| a == e) && p.is_file() }).collect();
         files.sort_by_cached_key(|p| natural(&fname(p)));
         post(&tx, Msg::Folder { gen, files: files.clone() });
         let note = note && !parts.is_empty() && !stale() && recent::remember(&path);
@@ -322,7 +364,7 @@ struct App {
     quality: u8, gpus: Option<(String, String)>, gpus_asked: bool, gpu: u8, gpu_start: u8,
     previews: Previews, previews_asked: bool, repaired: bool,
     upd: update::State, fresh: Option<update::Info>, auto: bool, others: (usize, Option<Instant>),
-    win: Win, win_checked: bool,
+    win: Win, win_checked: bool, win_seen: (Win, f64), win_saved: Win, zoom: u16, regrow: bool, base: f32, at: Places, crash: Option<String>,
     view: Show, recent: Vec<(PathBuf, Option<egui::TextureHandle>)>, recent_view: recent::View,
     #[cfg(feature = "mobile")]
     phone: phone::State,
@@ -337,26 +379,71 @@ const SURFACE: &str = "Центр: точка на поверхні";
 const AXES: [Color32; 3] = [c3(240, 98, 84), c3(134, 200, 92), c3(104, 168, 240)];
 
 impl App {
-    /// Запам'ятовує звичайний розмір вікна; на весь екран (F11) і згорнуте не рахуються.
+    /// Запам'ятовує розмір і місце вікна; на весь екран (F11) і згорнуте не рахуються.
     fn watch_window(&mut self, ctx: &egui::Context) {
+        // На iPhone кадри дає сама система (`ios/shim`).
+        #[cfg(not(feature = "ios"))]
+        {
+            // Повна частота монітора потрібна, лише коли модель крутять, наближають або вона їде до нового вигляду.
+            let busy = self.anim.is_some() || ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO || i.zoom_delta() != 1.0);
+            eframe::HOVER.store(!busy, std::sync::atomic::Ordering::Relaxed);
+        }
         let v = ctx.input(|i| i.viewport().clone());
         let (Some(r), Some(screen)) = (v.inner_rect, v.monitor_size) else { return };
-        if self.full || v.fullscreen == Some(true) || v.minimized == Some(true) || screen.x < 1.0 { return; }
-        self.win.max = v.maximized == Some(true);
-        if self.win.max { return; }
+        if v.minimized == Some(true) || screen.x < 1.0 { return; }
         let z = ctx.zoom_factor();
-        if !self.win_checked {
+        if self.full || v.fullscreen == Some(true) { return self.scale(ctx, screen * z, r.size(), true); }
+        let max = v.maximized == Some(true);
+        // У Linux сховане вікно не розгортається: просимо ще раз, коли його вже видно.
+        if cfg!(target_os = "linux") && self.win.max && !max && !self.win_checked {
             self.win_checked = true;
-            // Минулого разу екран міг бути більший.
-            let fit = Win::fit(r.size() * z, screen * z) / z;
-            if fit.x + 1.0 < r.width() || fit.y + 1.0 < r.height() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((screen - fit - vec2(16.0, 88.0)) * 0.5).max(Vec2::ZERO).to_pos2()));
-                return;
-            }
+            return ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
-        // Під час виходу з повного екрана вікно ще мить велике.
-        if r.width() < screen.x || r.height() < screen.y { self.win.size = (r.size() * z).max(Win::MIN); }
+        self.scale(ctx, screen * z, r.size(), max);
+        self.win.max = max;
+        let at = v.outer_rect.map(|o| (o.min.to_vec2() * ctx.pixels_per_point()).round()).map(|p| [p.x as i32, p.y as i32]).filter(|p| p.iter().all(|v| v.abs() < 30_000));
+        if max {
+            // Розгорнули на іншому моніторі: наступного разу відкриємо там само.
+            if let Some([x, y]) = at { if let Some(a) = sys::area_at(x + 60, y + 60).filter(|a| self.win.at.is_none_or(|w| sys::area_at(w[0], w[1]) != Some(*a))) { self.win.at = Some([a[0] + 60, a[1] + 60]); } }
+        } else {
+            if !self.win_checked {
+                self.win_checked = true;
+                // Минулого разу екран міг бути більший.
+                let fit = Win::fit(r.size() * z, screen * z) / z;
+                if fit.x + 1.0 < r.width() || fit.y + 1.0 < r.height() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
+                    if self.win.at.is_none() { ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((screen - fit - vec2(16.0, 88.0)) * 0.5).max(Vec2::ZERO).to_pos2())); }
+                    return;
+                }
+            }
+            // Під час виходу з повного екрана вікно ще мить велике.
+            if r.width() < screen.x || r.height() < screen.y { self.win.size = (r.size() * z).max(Win::MIN); self.win.at = at; }
+        }
+        // Пишемо, коли край відпустили, а не під час закриття: програму можуть закрити й без нас.
+        let now = ctx.input(|i| i.time);
+        if self.win_seen.0 != self.win { self.win_seen = (self.win, now); }
+        if self.win_saved == self.win { return; }
+        let left = 0.7 - (now - self.win_seen.1);
+        if left > 0.0 { ctx.request_repaint_after(std::time::Duration::from_secs_f64(left)); } else { self.win_saved = self.win; save_setting("window", &self.win.text()); }
+    }
+    /// Масштаб: вибраний людиною, але не більший, ніж уміщується на екрані. `screen` - у точках без масштабу.
+    fn scale(&mut self, ctx: &egui::Context, screen: Vec2, now: Vec2, max: bool) {
+        let base = (self.zoom as f32 / 100.0).min(Win::roof(screen));
+        if (self.base - base).abs() > 0.001 { (self.base, self.regrow) = (base, true); }
+        // У тісному вікні все трохи менше, щоб панелі не торкалися одна одної.
+        let z = base * snug(ctx.content_rect().size() * ctx.zoom_factor() / base, self.span(ctx).1 + 124.0);
+        if (ctx.zoom_factor() - z).abs() > 0.001 { ctx.set_zoom_factor(z); ctx.request_repaint(); return; }
+        // Найменше вікно в точках те саме, а в пікселях уже інше.
+        if max || !std::mem::take(&mut self.regrow) { return; }
+        let least = Win::MIN * base / z;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+        if now.x < least.x || now.y < least.y { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(now.max(least))); }
+    }
+    /// На крок більше чи менше; 0 - звичайний.
+    pub fn zoom_by(&mut self, d: i32) {
+        let at = ZOOMS.iter().position(|z| *z >= self.zoom).unwrap_or(3) as i32;
+        self.zoom = if d == 0 { 100 } else { ZOOMS[(at + d).clamp(0, ZOOMS.len() as i32 - 1) as usize] };
+        save_setting("zoom", &self.zoom.to_string());
     }
     fn new(cc: &eframe::CreationContext<'_>, tx: Sender<Msg>, rx: Receiver<Msg>, loading: Option<String>) -> Result<Self, String> {
         let _ = CTX.set(cc.egui_ctx.clone());
@@ -380,7 +467,8 @@ impl App {
             quality: setting("quality").parse().ok().filter(|q| *q < 3).unwrap_or(1), gpus: None, gpus_asked: false, gpu, gpu_start: gpu,
             previews: Previews::Unknown, previews_asked: false, repaired: sys::repaired(),
             upd: update::State::Idle, fresh: None, auto: setting("updates") != "off", others: (0, None),
-            win: Win::load(), win_checked: false,
+            win: Win::load(), win_checked: false, win_seen: (Win::load(), 0.0), win_saved: Win::load(),
+            zoom: setting("zoom").parse().ok().filter(|z| ZOOMS.contains(z)).unwrap_or(100), regrow: false, base: 1.0, at: Places::default(), crash: help::crashed(),
             view: Show::ALL, recent: vec![], recent_view: recent::View::load(),
             #[cfg(feature = "mobile")]
             phone: phone::State::new(),
@@ -396,7 +484,17 @@ impl App {
         app.ren.lock().unwrap().set_quality(app.quality);
         // Слайсери, прев'ю у Провіднику та оновлення - лише для комп'ютера.
         if cfg!(feature = "mobile") { return Ok(app); }
+        // Масштаб міняємо й запам'ятовуємо самі: від нього залежить найменше вікно.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        // Одразу, до першого кадру: інакше все готується двічі. Точно за монітором його уточнить `scale`.
+        if !app.win.max {
+            let base = app.zoom as f32 / 100.0;
+            let z = base * snug(app.win.size / base, app.span(&cc.egui_ctx).1 + 124.0);
+            // Не `set_zoom_factor`: він діє лише з другого кадру.
+            cc.egui_ctx.options_mut(|o| o.zoom_factor = z);
+        }
         if news::pending() { app.menu = Menu::News; }
+        if app.crash.is_some() { app.menu = Menu::Crash; }
         find_apps(&app.tx, false);
         app.previews_at_start();
         app.updates_at_start();
@@ -504,11 +602,14 @@ impl App {
                 Msg::Fetching(t) => self.upd = update::State::Loading(t),
                 Msg::Fetched(r) => self.update_ready(ctx, r),
                 Msg::Loaded { gen, path, res, ms } if gen == now => {
+                    sys::trim();
                     self.loading = None;
                     let keep = self.keep.take().filter(|k| k.path == path);
                     if let (Some(Keep { auto: true, .. }), Err(e)) = (&keep, &res) {
                         // Файл ще не дописано або зіпсовано: показуємо попередню модель і чекаємо на нову зміну.
                         self.say(msg(e), true);
+                        // Відповіді для попереднього читання вже не прийдуть: лінійка має попросити їх знову.
+                        self.topo_asked.retain(|i| self.topo.contains_key(i));
                         continue;
                     }
                     self.clear_marks();
@@ -860,7 +961,11 @@ impl App {
 
     fn keys(&mut self, ctx: &egui::Context) {
         let k = |key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.alt && !i.modifiers.command);
-        if self.menu != Menu::None && k(Key::Escape) { self.menu = Menu::None; return; }
+        if self.menu != Menu::None && k(Key::Escape) { if self.menu == Menu::Crash { self.forget_crash(); } self.menu = Menu::None; return; }
+        if k(Key::F1) { self.toggle(Menu::Help); }
+        let by = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        let step = if by(Key::Plus) || by(Key::Equals) { Some(1) } else if by(Key::Minus) { Some(-1) } else if by(Key::Num0) { Some(0) } else { None };
+        if let Some(d) = step { self.zoom_by(d); self.say(tf("Масштаб {}%", &[&self.zoom]), false); }
         if self.doc.is_some() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) { self.toggle(Menu::Save); }
             if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) { self.shot = Some((Shot::Copy, false)); }
@@ -1017,16 +1122,18 @@ impl App {
         let p = self.pal();
         let world = self.model();
         let m = (self.cam.proj(self.aspect, self.radius()) * self.cam.view() * world).as_dmat4();
-        let at = |q: glam::DVec3| { let v = m * q.extend(1.0); let v = v / v.w.max(1e-9); rect.center() + vec2(v.x as f32 * rect.width() * 0.5, -v.y as f32 * rect.height() * 0.5) };
+        // Точку позаду ока ставимо далеко за край екрана.
+        let at = |q: glam::DVec3| { let v = m * q.extend(1.0); if v.w <= 1e-9 { return rect.min - vec2(1e4, 1e4); } let v = v / v.w; rect.center() + vec2(v.x as f32 * rect.width() * 0.5, -v.y as f32 * rect.height() * 0.5) };
+        let seg = |a, b| camera::visible(&m, a, b, [rect.width(), rect.height()]).map(|l| l.map(|p| rect.center() + vec2(p[0], p[1])));
         let pa = ui.painter();
         let mark = |f: &Feature, s: Stroke| {
             // Довгі криві проріджуємо: на екрані різниці немає.
             let step = (f.lines.len() / 2 / 4000 + 1) * 2;
-            for i in (0..f.lines.len()).step_by(step) { pa.line_segment([at(f.lines[i]), at(f.lines[(i + step - 1).min(f.lines.len() - 1)])], s); }
+            for i in (0..f.lines.len()).step_by(step) { if let Some(l) = seg(f.lines[i], f.lines[(i + step - 1).min(f.lines.len() - 1)]) { pa.line_segment(l, s); } }
             match f.kind {
                 Kind::Point(q) => { pa.circle(at(q), 5.0, YELLOW, Stroke::new(1.5_f32, ON_YELLOW)); }
                 Kind::Circle { c, .. } => { pa.circle_filled(at(c), 3.0, YELLOW); }
-                Kind::Cylinder { a, b, .. } => { pa.extend(egui::Shape::dashed_line(&[at(a), at(b)], Stroke::new(1.5_f32, s.color), 7.0, 4.0)); }
+                Kind::Cylinder { a, b, .. } => { if let Some(l) = seg(a, b) { pa.extend(egui::Shape::dashed_line(&l, Stroke::new(1.5_f32, s.color), 7.0, 4.0)); } }
                 _ => {}
             }
         };
@@ -1039,6 +1146,8 @@ impl App {
             if !head.is_empty() { g.push(pa.layout_no_wrap(head, FontId::new(if strong { 18.0 } else { 14.0 }, bold), p.text)); }
             g.extend(rest.into_iter().map(|t| pa.layout_no_wrap(t, FontId::proportional(12.0), p.dim)));
             let size = vec2(g.iter().map(|g| g.size().x).fold(0.0, f32::max) + 20.0, g.iter().map(|g| g.size().y).sum::<f32>() + 12.0);
+            // Місце виміру поза екраном: показуємо відповідь угорі посередині, а не в кутку під панелями.
+            let anchor = if rect.contains(anchor) { anchor } else { pos2(rect.center().x - size.x * 0.5 - 16.0, rect.top() + (rect.height() * 0.16).max(60.0)) };
             let mut b = Rect::from_min_size(anchor + vec2(16.0, 14.0), size);
             let room = rect.shrink(8.0);
             b = b.translate(vec2((room.right() - b.right()).min(0.0) + (room.left() - b.left()).max(0.0), (room.bottom() - 70.0 - b.bottom()).min(0.0) + (room.top() - b.top()).max(0.0)));
@@ -1062,10 +1171,9 @@ impl App {
             let mut anchor = at((a.f.at + b.f.at) * 0.5);
             if let Some((u, v)) = r.line {
                 let (x, y) = (at(u), at(v));
-                pa.line_segment([x, y], Stroke::new(4.5_f32, ON_YELLOW));
-                pa.line_segment([x, y], Stroke::new(2.0_f32, YELLOW));
+                if let Some(l) = seg(u, v) { pa.line_segment(l, Stroke::new(4.5_f32, ON_YELLOW)); pa.line_segment(l, Stroke::new(2.0_f32, YELLOW)); }
                 for q in [x, y] { pa.circle(q, 4.0, YELLOW, Stroke::new(1.5_f32, ON_YELLOW)); }
-                anchor = x.lerp(y, 0.5);
+                anchor = seg(u, v).map_or(x.lerp(y, 0.5), |l| l[0].lerp(l[1], 0.5));
                 if r.unit == Unit::Mm {
                     let d = world.transform_vector3((v - u).as_vec3()).abs();
                     if [d.x, d.y, d.z].iter().filter(|c| **c > r.value as f32 * 1e-3).count() > 1 { rest.push(format!("X {}  Y {}  Z {}", bare(d.x), bare(d.y), bare(d.z))); }
@@ -1138,7 +1246,9 @@ impl App {
         let view = self.view;
         let rows: Vec<usize> = (0..d.items.len()).filter(|i| view.listed(&d.items[*i])).collect();
         let avail = ctx.content_rect().height();
-        egui::Area::new("browser".into()).anchor(Align2::LEFT_TOP, vec2(10.0, 60.0)).show(ctx, |ui| card.show(ui, |ui| {
+        let room = self.at.floor(10.0..INFO + 32.0, avail) - 60.0;
+        let list = (avail - 484.0).max(80.0).min(room - 146.0).max(50.0);
+        let seat = egui::Area::new("browser".into()).anchor(Align2::LEFT_TOP, vec2(10.0, 60.0)).show(ctx, |ui| card.show(ui, |ui| {
             ui.set_width(INFO);
             ui.spacing_mut().item_spacing.y = 1.0;
             // Згорнута панель рівно такої висоти, як кнопки поруч.
@@ -1152,7 +1262,7 @@ impl App {
             if !open { return; }
             ui.separator();
             if rows.len() > 1 {
-                egui::ScrollArea::vertical().max_height((avail - 484.0).max(80.0)).min_scrolled_height((avail - 484.0).max(80.0)).auto_shrink([false, true]).show_rows(ui, 24.0, rows.len(), |ui, range| {
+                egui::ScrollArea::vertical().max_height(list).min_scrolled_height(list).auto_shrink([false, true]).show_rows(ui, 24.0, rows.len(), |ui, range| {
                     for i in rows[range].iter().copied() {
                         let it = &d.items[i];
                         // Тіло схованого філамента теж не видно.
@@ -1178,7 +1288,9 @@ impl App {
             }
             units = self.segments(ui, "units", vec2(INFO, 26.0), &[tr("мм"), tr("дюйми")], inch() as usize);
             ui.add_space(3.0);
-            let mut row = |k: &'static str, v: String, col: Color32| { ui.horizontal(|ui| {
+            // У низькому вікні панель не має заходити під нижні кнопки: лишаємо найважливіше.
+            let mut left = ((room - (ui.cursor().top() - 60.0) - 10.0) / 19.0) as i32;
+            let mut row = |k: &'static str, v: String, col: Color32| { left -= 1; if left < 0 { return; } ui.horizontal(|ui| {
                 ui.label(RichText::new(tr(k)).size(12.5).color(p.dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(v).size(12.5).color(col)));
             }); };
@@ -1192,13 +1304,14 @@ impl App {
                 if open == 0 && vis().all(|i| i.edges) {
                     row("Об'єм", volume(vis().map(|i| i.stats.unwrap().volume).sum::<f64>() as f32), p.text);
                 }
-                row("Площа", area(vis().map(|i| i.stats.unwrap().area).sum::<f64>() as f32), p.text);
                 if open > 0 { row("Відкриті ребра", group(open), p.warn); }
-            }
-            if d.skipped > 0 { row("Пропущено граней", group(d.skipped), p.warn); }
+                if d.skipped > 0 { row("Пропущено граней", group(d.skipped), p.warn); }
+                row("Площа", area(vis().map(|i| i.stats.unwrap().area).sum::<f64>() as f32), p.text);
+            } else if d.skipped > 0 { row("Пропущено граней", group(d.skipped), p.warn); }
             row("Трикутники", group(vis().map(|i| i.tris).sum()), p.text);
             row("Відкрито за", if d.ms < 1000 { tf("{} мс", &[&d.ms]) } else { tf("{} с", &[&point(format!("{:.1}", d.ms as f32 / 1000.0))]) }, p.dim);
-        }));
+        })).response.rect;
+        self.at.side = Some(seat);
         self.panel = open;
         if let Some(n) = units { INCH.store(n == 1, Ordering::Relaxed); save_setting("units", if n == 1 { "in" } else { "mm" }); }
         if let Some(i) = only {
@@ -1218,8 +1331,9 @@ impl App {
     fn bottom(&mut self, ctx: &egui::Context) {
         if self.doc.is_none() { return; }
         let p = self.pal();
+        let mut low = vec![];
         if self.placing {
-            egui::Area::new("place".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+            let r = egui::Area::new("place".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
                 const W: f32 = 360.0;
                 ui.set_width(W);
                 ui.label(RichText::new(tr("Клацніть кут, отвір чи грань. З Shift - без прилипання")).size(12.0).color(p.dim));
@@ -1232,8 +1346,9 @@ impl App {
                     if ui.add(b(tr("Готово"), true)).clicked() { self.place(false); }
                 });
             }));
+            low.push(r.response.rect);
         } else if self.section.is_some() {
-            egui::Area::new("section".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+            let r = egui::Area::new("section".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
                 let mut s = self.section.unwrap();
                 ui.add_space(4.0);
                 for (i, n) in ["X", "Y", "Z"].iter().enumerate() {
@@ -1248,15 +1363,17 @@ impl App {
                 if ui.add(egui::Button::new(RichText::new(tr("Інший бік")).color(p.text)).fill(p.hover)).clicked() { s.flip ^= true; }
                 self.section = Some(s);
             })));
+            low.push(r.response.rect);
         } else if self.measuring && self.sel.len() < 2 && !self.full {
-            egui::Area::new("hint".into()).interactable(false).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+            let r = egui::Area::new("hint".into()).interactable(false).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -78.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.label(tr(if self.doc.as_ref().is_some_and(|d| d.items.iter().enumerate().any(|(i, _)| self.topo_asked.contains(&i) && !self.topo.contains_key(&i))) { "Готую лінійку…" }
                     else if self.sel.is_empty() { "Клацніть грань, ребро, отвір або кут. З Shift - довільна точка" } else { "Тепер другий елемент. Esc - почати спочатку" }));
             }));
+            low.push(r.response.rect);
         }
         let x = self.span(ctx).0;
-        egui::Area::new("bottom".into()).pivot(Align2::LEFT_BOTTOM).fixed_pos(pos2(x, ctx.content_rect().bottom() - 12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
+        let r = egui::Area::new("bottom".into()).pivot(Align2::LEFT_BOTTOM).fixed_pos(pos2(x, ctx.content_rect().bottom() - 12.0)).show(ctx, |ui| self.card().show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.group(ui, tr("Інструменти"), |s, ui| {
                 if s.btn(ui, Icon::Fit, false, tr("Показати все (F)")) { s.show_all(ctx); }
@@ -1288,6 +1405,10 @@ impl App {
                 }
             });
         })));
+        low.push(r.response.rect);
+        // Панель змінила висоту: решта має посунутися одразу.
+        if self.at.low.len() != low.len() || self.at.low.iter().zip(&low).any(|(a, b)| a.min.distance(b.min) > 0.5) { ctx.request_repaint(); }
+        self.at.low = low;
         self.slicer_bar(ctx);
     }
 
@@ -1300,7 +1421,7 @@ impl App {
         let cube = egui::Area::new("cube".into()).anchor(Align2::RIGHT_TOP, vec2(-4.0, 52.0));
         #[cfg(feature = "mobile")]
         let cube = egui::Area::new("cube".into()).fixed_pos(self.cube_at(ctx));
-        cube.show(ctx, |ui| {
+        let seat = cube.show(ctx, |ui| {
             let (area, resp) = ui.allocate_exact_size(vec2(132.0, 166.0), Sense::click_and_drag());
             let pa = ui.painter();
             let c = pos2(area.center().x, area.top() + 66.0);
@@ -1378,7 +1499,8 @@ impl App {
             ui.painter().rect_filled(hr, 11.0, if on { YELLOW } else { p.panel });
             ui.painter().text(hr.center(), Align2::CENTER_CENTER, tr("Скинути"), FontId::proportional(12.0), if on { ON_YELLOW } else { p.dim });
             if hb.on_hover_text(tr("Початковий вигляд (H)")).clicked() { act = Some(None); }
-        });
+        }).response.rect;
+        self.at.cube = Some(seat);
         match act {
             Some(Some(a)) => self.look(ctx, a),
             Some(None) => { let t = self.fitted(camera::HOME.0, camera::HOME.1); self.go(ctx, t); }
@@ -1413,7 +1535,7 @@ impl App {
         }
         if self.menu != Menu::Apps { return; }
         const W: f32 = 264.0;
-        enum Act { Open(usize), Toggle(usize), Star(usize), Add, Scan, More }
+        enum Act { Open(usize), Toggle(usize), Star(usize), Add, Scan, More, Folder }
         let mut act = None;
         let area = egui::Area::new("apps_menu".into()).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(pos2(bar.center().x, bar.bottom() + 8.0)).show(ctx, |ui| self.card().inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -1464,17 +1586,22 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(W, 34.0), Sense::hover());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, if self.scanning { tr("Шукаю…") } else { tr("Немає програм для цього формату") }, FontId::proportional(13.0), p.dim);
             }
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).max(110.0)).min_scrolled_height((ctx.content_rect().height() - 330.0).max(110.0)).show(ui, |ui| for &i in &shown { app(ui, i, false, &mut act); });
+            let more = self.show_hidden && !hidden.is_empty();
+            let room = self.at.floor(bar.center().x - 140.0..bar.center().x + 140.0, ctx.content_rect().height()) - bar.bottom() - 8.0 - if hidden.is_empty() { 136.0 } else { 170.0 };
+            let room = (room * if more { 0.5 } else { 1.0 }).max(70.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| for &i in &shown { app(ui, i, false, &mut act); });
             ui.add_sized(vec2(W, 9.0), egui::Separator::default().horizontal());
+            if tool(ui, Icon::Open, tr("Показати файл у теці")) { act = Some(Act::Folder); }
             if tool(ui, Icon::Plus, tr("Додати програму…")) { act = Some(Act::Add); }
             if tool(ui, Icon::Rescan, if self.scanning { tr("Шукаю…") } else { tr("Пошукати слайсери ще раз") }) { act = Some(Act::Scan); }
             if !hidden.is_empty() {
                 if tool(ui, if self.show_hidden { Icon::EyeOff } else { Icon::Eye }, &tf("Приховані: {}", &[&hidden.len()])) { act = Some(Act::More); }
-                if self.show_hidden { for &i in &hidden { app(ui, i, true, &mut act); } }
+                if more { egui::ScrollArea::vertical().id_salt("off").max_height(room).min_scrolled_height(room).show(ui, |ui| for &i in &hidden { app(ui, i, true, &mut act); }); }
             }
         })).response.rect;
         match act {
             Some(Act::Open(i)) => self.open_in(i),
+            Some(Act::Folder) => { self.menu = Menu::None; if !self.doc.as_ref().is_some_and(|d| sys::reveal(&d.path)) { self.say(tr("Не вдалося відкрити теку").into(), true); } }
             Some(Act::Star(i)) => {
                 let exe = self.apps[i].exe.clone();
                 self.fav = if self.fav == exe { PathBuf::new() } else { exe };
@@ -1523,10 +1650,24 @@ impl App {
         if left.is_zero() { self.toast = None; return; }
         ctx.request_repaint_after(left);
         let p = self.pal();
-        egui::Area::new("toast".into()).interactable(false).anchor(Align2::CENTER_TOP, vec2(0.0, 62.0)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.label(RichText::new(text).color(if *bad { p.warn } else { p.text }));
+        let room = self.note_room(ctx) - 30.0;
+        let g = ctx.fonts_mut(|f| f.layout(text.clone(), FontId::proportional(13.0), if *bad { p.warn } else { p.text }, room));
+        let size = g.size() + vec2(30.0, 20.0);
+        let view = ctx.content_rect();
+        // Без моделі посередині стоїть картка, тож повідомлення внизу; з моделлю - вгорі, під рядком «Відкриваю».
+        let y = if self.doc.is_none() { view.bottom() - 12.0 - size.y } else if self.loading.is_some() { 104.0 } else { 62.0 };
+        egui::Area::new("toast".into()).interactable(false).fixed_pos(pos2(self.note_x(ctx, size.x), y)).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+            let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+            ui.painter().galley(r.min, g, p.text);
         }));
+    }
+
+    /// Повідомлення стоїть між панелями, а не на них.
+    fn note_room(&self, ctx: &egui::Context) -> f32 { let w = ctx.content_rect().width(); if self.doc.is_none() { w - 20.0 } else { let g = self.at.gap(w); (g.1 - g.0).max(180.0) } }
+    fn note_x(&self, ctx: &egui::Context, size: f32) -> f32 {
+        let w = ctx.content_rect().width();
+        let g = if self.doc.is_none() { (10.0, w - 10.0) } else { self.at.gap(w) };
+        ((w - size) * 0.5).min(g.1 - size).max(g.0).round()
     }
 
     fn center(&mut self, ctx: &egui::Context) {
@@ -1534,15 +1675,20 @@ impl App {
         let card = self.card().inner_margin(Margin::symmetric(28, 22));
         let bold = |s: String, z: f32| RichText::new(s).family(FontFamily::Name("b".into())).size(z).color(p.text);
         if let Some(n) = &self.loading {
-            let at = if self.doc.is_some() { (Align2::CENTER_TOP, vec2(0.0, 62.0)) } else { (Align2::CENTER_CENTER, Vec2::ZERO) };
-            egui::Area::new("load".into()).interactable(false).anchor(at.0, at.1).show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| ui.horizontal(|ui| {
+            let text = tf("Відкриваю {}", &[&short(n)]);
+            let wide = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), FontId::proportional(13.0), p.text).size().x) + 60.0;
+            let a = egui::Area::new("load".into()).interactable(false);
+            let a = if self.doc.is_some() { a.fixed_pos(pos2(self.note_x(ctx, wide), 62.0)) } else { a.anchor(Align2::CENTER_CENTER, Vec2::ZERO) };
+            a.show(ctx, |ui| self.card().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-                ui.label(tf("Відкриваю {}", &[&short(n)]));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.label(RichText::new(text).size(13.0));
             })));
             return;
         }
-        if self.doc.is_some() { return; }
-        egui::Area::new("empty".into()).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| card.show(ui, |ui| {
+        let id = egui::Id::new("empty");
+        if self.doc.is_some() || self.at.under(ctx.memory(|m| m.area_rect(id))) { return; }
+        egui::Area::new(id).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| card.show(ui, |ui| {
             let start = self.error.is_none();
             ui.set_width(if start { TILE * 3.0 + 16.0 } else { 330.0 });
             ui.vertical_centered(|ui| {
@@ -1555,6 +1701,9 @@ impl App {
                 if ui.add(b).clicked() { self.dialog(); }
                 if start { self.recents(ui); }
                 ui.add_space(12.0);
+                let hint = ui.add(egui::Label::new(RichText::new(tr("Клавіші й миша: F1")).size(12.0).color(p.dim)).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
+                if hint.clicked() { self.menu = Menu::Help; }
+                ui.add_space(4.0);
                 ui.label(RichText::new(concat!("Shybka ", env!("CARGO_PKG_VERSION"), "  ·  by gato")).size(11.5).color(p.dim));
             });
         }));
@@ -1613,15 +1762,30 @@ impl eframe::App for App {
         let near = |m: &[Menu], f: fn(Pos2, Rect) -> bool| !bare || m.contains(&menu) || ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| f(p, i.content_rect())));
         let low = near(&[Menu::Fils, Menu::Plates], |p, r| p.y > r.bottom() - 130.0);
         let high = near(&[Menu::Shot], |p, r| p.y < r.top() + 240.0 && p.x > r.right() - 250.0);
-        if !full && near(&[Menu::Settings], |p, r| p.x < r.left() + 250.0 && p.y < r.bottom() - 130.0) { self.browser(ctx); self.settings(ctx); }
-        if high { self.compass(ctx); self.camera(ctx); }
+        // Велике вікно посередині лишається саме: панелі під ним не потрібні.
+        if matches!(menu, Menu::News | Menu::Help | Menu::Crash) {
+            self.at = Places::default();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, "shade".into())).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(110));
+            self.news(ctx);
+            self.help(ctx);
+            self.crash(ctx);
+            return;
+        }
+        // Панель, на яку лягло б відкрите меню, на цей час ховається.
+        let (hide_side, hide_cube) = (self.at.under(self.at.side), self.at.under(self.at.cube));
+        let was = self.at.menu.take();
+        if !full && near(&[Menu::Settings], |p, r| p.x < r.left() + 250.0 && p.y < r.bottom() - 130.0) {
+            if !hide_side { self.at.side = None; self.browser(ctx); }
+            self.settings(ctx);
+        } else { self.at.side = None; }
+        if high { if !hide_cube { self.compass(ctx); } self.camera(ctx); } else { self.at.cube = None; }
         if near(&[Menu::Save, Menu::Apps], |p, r| p.y < r.top() + 90.0) { self.top(ctx); self.switcher(ctx); self.apps_bar(ctx); }
+        if low || self.section.is_some() || self.placing { self.bottom(ctx); } else { self.at.low.clear(); }
+        if self.at.menu != was { ctx.request_repaint(); }
         self.toast(ctx);
-        if low || self.section.is_some() || self.placing { self.bottom(ctx); }
         self.center(ctx);
-        self.news(ctx);
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { save_setting("window", &self.win.text()); }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { if self.win != self.win_saved { save_setting("window", &self.win.text()); } }
 }
 
 #[cfg(test)]
@@ -1633,10 +1797,29 @@ mod tests {
         assert_eq!((fine(250.0), fine(1500.0)), ("250,00".into(), "1500,0".into()));
     }
     #[test]
+    fn panels_keep_apart() {
+        // Просторе вікно нічого не зменшує, найменше - на п'яту частину, верхній ряд уміщується завжди.
+        assert_eq!((snug(vec2(1180.0, 760.0), 626.0), snug(vec2(640.0, 420.0), 626.0), snug(vec2(640.0, 900.0), 626.0)), (1.0, 0.8, 1.0));
+        assert!(640.0 / snug(vec2(640.0, 900.0), 775.0) >= 775.0);
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        let p = Places { low: vec![r(300.0, 400.0, 200.0, 60.0), r(50.0, 470.0, 700.0, 50.0)], side: Some(r(10.0, 60.0, 212.0, 300.0)), cube: Some(r(672.0, 52.0, 132.0, 166.0)), menu: Some(r(560.0, 60.0, 230.0, 90.0)) };
+        assert_eq!((p.floor(10.0..222.0, 540.0), p.floor(10.0..390.0, 540.0)), (462.0, 392.0));
+        assert!(p.under(p.cube) && !p.under(p.side) && !p.under(None));
+        assert_eq!(p.gap(800.0), (230.0, 552.0));
+    }
+    #[test]
     fn window_size_survives() {
-        let w = Win { size: vec2(1400.0, 900.0), max: true };
-        assert_eq!(Win::parse(&w.text()), w);
-        for s in ["", "abc", "NaN 5", "-3 900", "1400"] { assert_eq!(Win::parse(s), Win { size: vec2(1180.0, 760.0), max: false }, "{s}"); }
+        for max in [true, false] { for at in [None, Some([-1900, 40]), Some([0, 0])] {
+            let w = Win { size: vec2(1400.0, 900.0), max, at };
+            assert_eq!(Win::parse(&w.text()), w);
+        } }
+        // Запис попередніх версій.
+        assert_eq!(Win::parse("1400 900 max"), Win { size: vec2(1400.0, 900.0), max: true, at: None });
+        for s in ["", "abc", "NaN 5", "-3 900", "1400"] { assert_eq!(Win::parse(s), Win { size: vec2(1180.0, 760.0), max: false, at: None }, "{s}"); }
+        for s in ["1400 900 at -32000 -32000", "1400 900 at 5", "1400 900 at x y"] { assert_eq!(Win::parse(s).at, None, "{s}"); }
+        // Масштаб не більший, ніж уміщує екран: FullHD, старий ноутбук, FullHD із масштабом Windows 150%.
+        assert!(Win::roof(vec2(1920.0, 1080.0)) > 2.0);
+        assert!((1.5..1.7).contains(&Win::roof(vec2(1366.0, 768.0))) && (1.4..1.6).contains(&Win::roof(vec2(1280.0, 720.0))));
         assert_eq!(Win::parse("100 100").size, Win::MIN);
         assert_eq!(Win::fit(vec2(2400.0, 1300.0), vec2(1366.0, 768.0)), vec2(1350.0, 680.0));
         assert_eq!(Win::fit(vec2(1180.0, 600.0), vec2(1920.0, 1080.0)), vec2(1180.0, 600.0));
@@ -1656,9 +1839,10 @@ fn thumb() -> Option<bool> {
 #[cfg(not(any(target_os = "android", feature = "ios")))]
 fn main() {
     #[cfg(windows)]
-    if let Some(c) = shybka_preview::cli(&std::env::args().skip(1).collect::<Vec<_>>()) { std::process::exit(c); }
+    if let Some(c) = shybka_preview::cli(&std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()) { std::process::exit(c); }
     #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).is_some_and(|a| a == "--thumb") { std::process::exit(!thumb().unwrap_or(false) as i32); }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--thumb") { std::process::exit(!thumb().unwrap_or(false) as i32); }
+    sys::thrifty();
     lang::set(&setting("lang"));
     let (tx, rx) = channel();
     // Читаємо файл ще до появи вікна: обидва процеси йдуть паралельно.
@@ -1667,7 +1851,10 @@ fn main() {
     INCH.store(setting("units") == "in", Ordering::Relaxed);
     if let Some(p) = arg { start(&tx, p, true); }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 };
+    help::arm();
     let win = Win::load();
+    #[cfg(not(feature = "mobile"))]
+    if let Ok(mut p) = eframe::PLACE.lock() { *p = win.place(sys::others()); }
     #[cfg(feature = "mobile")]
     droid::pretend();
     #[cfg(feature = "mobile")]
@@ -1676,6 +1863,8 @@ fn main() {
         viewport: egui::ViewportBuilder::default().with_inner_size(win.size).with_maximized(win.max).with_min_inner_size(if cfg!(feature = "mobile") { vec2(300.0, 300.0) } else { Win::MIN }).with_icon(icon).with_app_id("shybka").with_drag_and_drop(true),
         centered: true,
         renderer: eframe::Renderer::Glow,
+        // Частоту кадрів тримає сам eframe за монітором: драйвери NVIDIA чекають на vsync у циклі й займають ціле ядро.
+        vsync: false,
         ..Default::default()
     };
     #[cfg(target_os = "macos")]

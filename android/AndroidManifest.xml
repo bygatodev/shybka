@@ -22,7 +22,24 @@
                 <data android:mimeType="application/vnd.ms-pki.stl" />
                 <data android:mimeType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml" />
                 <data android:mimeType="application/x-tgif" />
+                <data android:mimeType="application/x-amf" />
+                <data android:mimeType="application/amf" />
+                <data android:mimeType="application/ply" />
+                <data android:mimeType="application/x-ply" />
+                <data android:mimeType="image/x-3ds" />
+                <data android:mimeType="application/x-3ds" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="application/dxf" />
+                <data android:mimeType="x-world/x-vrml" />
                 <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!-- Telegram та інші не знають розширень 3D-файлів і називають їх текстом. Тут Шибка впізнає файл за назвою, а до решти текстів не береться.
+                 Самі розширення вписує `build.sh` із `crates/core/src/formats.rs`. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:host="*" android:mimeType="*/*" />
+                <!-- names -->
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -32,6 +49,15 @@
                 <data android:mimeType="application/vnd.ms-pki.stl" />
                 <data android:mimeType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml" />
                 <data android:mimeType="application/x-tgif" />
+                <data android:mimeType="application/x-amf" />
+                <data android:mimeType="application/amf" />
+                <data android:mimeType="application/ply" />
+                <data android:mimeType="application/x-ply" />
+                <data android:mimeType="image/x-3ds" />
+                <data android:mimeType="application/x-3ds" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="application/dxf" />
+                <data android:mimeType="x-world/x-vrml" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>

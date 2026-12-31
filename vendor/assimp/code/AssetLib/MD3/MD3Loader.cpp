@@ -389,13 +389,13 @@ void MD3Importer::ValidateHeaderOffsets() {
 // ------------------------------------------------------------------------------------------------
 void MD3Importer::ValidateSurfaceHeaderOffsets(const MD3::Surface *pcSurf) {
     // Calculate the relative offset of the surface
-    const int32_t ofs = int32_t((const unsigned char *)pcSurf - this->mBuffer);
-    if (ofs + sizeof(MD3::Surface) > fileSize) {
+    const int64_t ofs = int64_t((const unsigned char *)pcSurf - this->mBuffer);
+    if (ofs < 0 || ofs + int64_t(sizeof(MD3::Surface)) > int64_t(fileSize)) {
         throw DeadlyImportError("Surface header is outside file bounds");
     }
 
     auto inRange = [this, ofs](uint32_t rel_offset, uint32_t count, size_t elem_size) -> bool {
-        size_t abs_offset = ofs + rel_offset;
+        size_t abs_offset = size_t(ofs) + rel_offset;
         if (count > 0 && elem_size > 0 && count > SIZE_MAX / elem_size) return false;
         size_t total = abs_offset + size_t(count) * elem_size;
         return abs_offset <= fileSize && total <= fileSize;
@@ -1010,6 +1010,7 @@ void MD3Importer::InternReadFile(const std::string &pFile, aiScene *pScene, IOSy
         }
 
         // Go to the next surface
+        if (iNum && pcSurfaces->OFS_END < sizeof(MD3::Surface)) throw DeadlyImportError("Invalid MD3 surface header");
         pcSurfaces = (BE_NCONST MD3::Surface *)(((unsigned char *)pcSurfaces) + pcSurfaces->OFS_END);
     }
 

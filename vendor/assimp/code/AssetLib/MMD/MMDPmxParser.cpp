@@ -547,6 +547,13 @@ namespace pmx
             throw DeadlyImportError("MMD: Unsupported version (must be 2.0 or 2.1): ", ai_to_string(version));
         }
 		this->setting.Read(stream);
+		if (setting.uv > 4) throw DeadlyImportError("MMD: too many UV sets");
+		// Shybka: a damaged file must not make us allocate or read more than it holds
+		const std::streamoff here = stream->tellg();
+		stream->seekg(0, std::ios::end);
+		const std::streamoff total = stream->tellg();
+		stream->seekg(here);
+		auto check = [&](int count) { if (!*stream || count < 0 || count > total) throw DeadlyImportError("MMD: the file is damaged"); };
 
 		this->model_name = ReadString(stream, setting.encoding);
 		this->model_english_name = ReadString(stream, setting.encoding);
@@ -555,6 +562,7 @@ namespace pmx
 
 		// read vertices
 		stream->read((char*) &vertex_count, sizeof(int));
+		check(vertex_count);
 		this->vertices = mmd::make_unique<PmxVertex []>(vertex_count);
 		for (int i = 0; i < vertex_count; i++)
 		{
@@ -563,6 +571,7 @@ namespace pmx
 
 		// read indices
 		stream->read((char*) &index_count, sizeof(int));
+		check(index_count);
 		this->indices = mmd::make_unique<int []>(index_count);
 		for (int i = 0; i < index_count; i++)
 		{
@@ -571,6 +580,7 @@ namespace pmx
 
 		// read texture names
 		stream->read((char*) &texture_count, sizeof(int));
+		check(texture_count);
 		this->textures = mmd::make_unique<std::string []>(texture_count);
 		for (int i = 0; i < texture_count; i++)
 		{
@@ -579,6 +589,7 @@ namespace pmx
 
 		// read materials
 		stream->read((char*) &material_count, sizeof(int));
+		check(material_count);
 		this->materials = mmd::make_unique<PmxMaterial []>(material_count);
 		for (int i = 0; i < material_count; i++)
 		{
@@ -587,6 +598,7 @@ namespace pmx
 
 		// read bones
 		stream->read((char*) &this->bone_count, sizeof(int));
+		check(bone_count);
 		this->bones = mmd::make_unique<PmxBone []>(this->bone_count);
 		for (int i = 0; i < this->bone_count; i++)
 		{
@@ -595,6 +607,7 @@ namespace pmx
 
 		// read morphs
 		stream->read((char*) &this->morph_count, sizeof(int));
+		check(morph_count);
 		this->morphs = mmd::make_unique<PmxMorph []>(this->morph_count);
 		for (int i = 0; i < this->morph_count; i++)
 		{
@@ -603,6 +616,7 @@ namespace pmx
 
 		// read display frames
 		stream->read((char*) &this->frame_count, sizeof(int));
+		check(frame_count);
 		this->frames = mmd::make_unique<PmxFrame []>(this->frame_count);
 		for (int i = 0; i < this->frame_count; i++)
 		{
@@ -611,6 +625,7 @@ namespace pmx
 
 		// read rigid bodies
 		stream->read((char*) &this->rigid_body_count, sizeof(int));
+		check(rigid_body_count);
 		this->rigid_bodies = mmd::make_unique<PmxRigidBody []>(this->rigid_body_count);
 		for (int i = 0; i < this->rigid_body_count; i++)
 		{
@@ -619,6 +634,7 @@ namespace pmx
 
 		// read joints
 		stream->read((char*) &this->joint_count, sizeof(int));
+		check(joint_count);
 		this->joints = mmd::make_unique<PmxJoint []>(this->joint_count);
 		for (int i = 0; i < this->joint_count; i++)
 		{
