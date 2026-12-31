@@ -5,7 +5,7 @@
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.uk.png" width="380" alt="Завантажити: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.uk.png" width="380" alt="Завантажити: Linux AppImage"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.uk.png" width="380" alt="Завантажити: Mac Apple silicon"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.uk.png" width="380" alt="Завантажити: Mac Intel"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.uk.png" width="380" alt="Завантажити: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.uk.png" width="380" alt="Завантажити: iPhone, iPad"></a></p>
-<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.uk.png" width="380" alt="Завантажити: Android, CAD"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.uk.png" width="380" alt="Завантажити: Шибка КАД для Android"></a></p>
 <p align="center"><a href="#встановлення">Як встановити</a> · <a href="https://github.com/bygatodev/shybka/releases">Що нового та всі версії</a></p>
 
 ![Шибка з відкритою моделлю](docs/main.uk.png)
@@ -65,7 +65,7 @@
 | Mac з Apple silicon (M1 і новіші) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Перетягніть Шибку в Applications, далі див. нижче |
 | Mac з Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | Так само |
 | Android 8 і новіший | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Відкрийте файл і дозвольте встановлення |
-| Android, CAD-формати | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | Окрема програма «Шибка КАД», близько 195 МБ. Стоїть поруч зі звичайною |
+| Шибка КАД для Android | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | Окрема програма для STEP, IGES, SLDPRT та інших CAD-форматів, близько 195 МБ. Стоїть поруч зі звичайною |
 | iPhone, iPad (iOS 14 і новіша) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Через AltStore, SideStore або Sideloadly, див. нижче |
 
 Програма поки не має платних сертифікатів, тож кожна система обережна по-своєму:

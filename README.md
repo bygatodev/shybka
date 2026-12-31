@@ -5,7 +5,7 @@
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/shybka_amd64.deb"><img src="docs/get-linux-deb.png" width="380" alt="Download: Linux .deb"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-x86_64.AppImage"><img src="docs/get-linux-appimage.png" width="380" alt="Download: Linux AppImage"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg"><img src="docs/get-mac-arm.png" width="380" alt="Download: Mac Apple silicon"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg"><img src="docs/get-mac-intel.png" width="380" alt="Download: Mac Intel"></a></p>
 <p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk"><img src="docs/get-android.png" width="380" alt="Download: Android"></a> <a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa"><img src="docs/get-ios.png" width="380" alt="Download: iPhone, iPad"></a></p>
-<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.png" width="380" alt="Download: Android, CAD"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk"><img src="docs/get-android-cad.png" width="380" alt="Download: Shybka CAD for Android"></a></p>
 <p align="center"><a href="#install">How to install</a> · <a href="https://github.com/bygatodev/shybka/releases">What's new and all versions</a></p>
 
 ![Shybka with a model open](docs/main.png)
@@ -66,7 +66,7 @@ All files are in the [latest release](https://github.com/bygatodev/shybka/releas
 | Mac, Apple silicon (M1 and newer) | [Shybka-mac-apple-silicon.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-apple-silicon.dmg) | Drag Shybka to Applications, then see below |
 | Mac, Intel | [Shybka-mac-intel.dmg](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-mac-intel.dmg) | The same |
 | Android 8 and newer | [Shybka.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.apk) | Open the file and allow the installation |
-| Android, CAD formats | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | A separate app, Shybka CAD, about 195 MB. Installs next to the regular one |
+| Shybka CAD for Android | [Shybka-CAD.apk](https://github.com/bygatodev/shybka/releases/latest/download/Shybka-CAD.apk) | A separate app for STEP, IGES, SLDPRT and other CAD formats, about 195 MB. Installs next to the regular one |
 | iPhone, iPad (iOS 14 and newer) | [Shybka.ipa](https://github.com/bygatodev/shybka/releases/latest/download/Shybka.ipa) | Install with AltStore, SideStore or Sideloadly, see below |
 
 The program is not signed with paid certificates yet, so each system is careful in its own way:
